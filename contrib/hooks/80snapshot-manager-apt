@@ -1,0 +1,3 @@
+// Snapshot Manager: snapshot pre/post wokół apt/dpkg
+DPkg::Pre-Invoke  { "/usr/share/snapshot-manager/hooks/sm-hook.sh pre apt || true"; };
+DPkg::Post-Invoke { "/usr/share/snapshot-manager/hooks/sm-hook.sh post apt || true"; };
