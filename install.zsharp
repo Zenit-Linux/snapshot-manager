@@ -1,0 +1,39 @@
+#!/bin/sh
+# Instalator Snapshot Managera. Użycie: sudo ./install.sh [--enable] [--uninstall]
+#   --enable     utwórz konfigurację "root" (jeśli brak) i włącz timer snapshotów w tle
+# Zmienne: DESTDIR (pakietowanie), PREFIX (domyślnie /usr). Wymaga interpretera `zsi` w PATH.
+set -eu
+PREFIX="${PREFIX:-/usr}"; D="${DESTDIR:-}"; HERE=$(cd "$(dirname "$0")" && pwd)
+SHARE="$D$PREFIX/share/snapshot-manager"
+if [ "${1:-}" = "--uninstall" ]; then
+  systemctl disable --now snapshot-manager.timer 2>/dev/null || true
+  rm -rf "$SHARE" "$D$PREFIX/bin/snapshot-manager" "$D/usr/lib/systemd/system/snapshot-manager.service" "$D/usr/lib/systemd/system/snapshot-manager.timer" \
+         "$D$PREFIX/share/polkit-1/actions/org.zenit.snapshot-manager.policy" "$D$PREFIX/share/applications/snapshot-manager.desktop" \
+         "$D/usr/share/libalpm/hooks/00-snapshot-manager-pre.hook" "$D/usr/share/libalpm/hooks/zz-snapshot-manager-post.hook" "$D/etc/apt/apt.conf.d/80snapshot-manager"
+  echo "Usunięto (konfiguracja w /etc/snapshot-manager i snapshoty zostają)."; exit 0
+fi
+command -v zsi >/dev/null 2>&1 || [ -n "$D" ] || { echo "Brak interpretera 'zsi' w PATH (Z#: https://github.com/Zenit-Linux/Z-Sharp)" >&2; exit 1; }
+install -d "$SHARE/src" "$SHARE/gui" "$SHARE/hooks" "$D$PREFIX/bin"
+install -m 644 "$HERE"/src/*.zsharp "$SHARE/src/"
+install -m 644 "$HERE"/share/gui/* "$SHARE/gui/"
+install -m 755 "$HERE/contrib/hooks/sm-hook.sh" "$SHARE/hooks/"
+install -m 755 "$HERE/contrib/bin/snapshot-manager" "$D$PREFIX/bin/snapshot-manager"
+install -D -m 644 "$HERE/contrib/systemd/snapshot-manager.service" "$D/usr/lib/systemd/system/snapshot-manager.service"
+install -D -m 644 "$HERE/contrib/systemd/snapshot-manager.timer" "$D/usr/lib/systemd/system/snapshot-manager.timer"
+install -D -m 644 "$HERE/contrib/polkit/org.zenit.snapshot-manager.policy" "$D$PREFIX/share/polkit-1/actions/org.zenit.snapshot-manager.policy"
+install -D -m 644 "$HERE/contrib/desktop/snapshot-manager.desktop" "$D$PREFIX/share/applications/snapshot-manager.desktop"
+install -d "$D/etc/snapshot-manager/configs"
+if [ -d /usr/share/libalpm ] || [ -n "$D" ]; then
+  install -D -m 644 "$HERE/contrib/hooks/00-snapshot-manager-pre.hook" "$D/usr/share/libalpm/hooks/00-snapshot-manager-pre.hook"
+  install -D -m 644 "$HERE/contrib/hooks/zz-snapshot-manager-post.hook" "$D/usr/share/libalpm/hooks/zz-snapshot-manager-post.hook"
+fi
+[ -d /etc/apt/apt.conf.d ] && install -D -m 644 "$HERE/contrib/hooks/80snapshot-manager-apt" "$D/etc/apt/apt.conf.d/80snapshot-manager" || true
+echo "Zainstalowano w $SHARE"
+if [ "${1:-}" = "--enable" ] && [ -z "$D" ]; then
+  [ -f /etc/snapshot-manager/configs/root.toml ] || snapshot-manager create-config root /
+  systemctl daemon-reload
+  systemctl enable --now snapshot-manager.timer
+  echo "Timer włączony — snapshoty w tle działają. Sprawdź: snapshot-manager status"
+else
+  echo "Dalej: sudo snapshot-manager create-config root /  &&  sudo systemctl enable --now snapshot-manager.timer"
+fi
