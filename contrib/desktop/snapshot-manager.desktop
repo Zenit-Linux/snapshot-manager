@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Snapshot Manager
+Comment=Snapshoty i przywracanie systemu (btrfs)
+Exec=snapshot-manager gui
+Icon=drive-harddisk
+Terminal=true
+Categories=System;Settings;
