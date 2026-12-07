@@ -1,0 +1,10 @@
+[Unit]
+Description=Snapshot Manager: snapshot w tle i czyszczenie starych snapshotów btrfs
+Documentation=file:///usr/share/doc/snapshot-manager/README.md
+ConditionPathExists=/etc/snapshot-manager/configs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/snapshot-manager timeline
+Nice=19
+IOSchedulingClass=idle
