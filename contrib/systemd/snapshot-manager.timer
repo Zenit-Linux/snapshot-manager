@@ -1,0 +1,11 @@
+[Unit]
+Description=Snapshot Manager: cogodzinne snapshoty w tle
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
