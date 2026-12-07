@@ -1,0 +1,179 @@
+namespace config;
+
+import Std.Os;
+import Std.Toml;
+import sys;
+
+##
+ * config — konfiguracje snapshotów (jedna na subwolumen), np. /etc/snapshot-manager/configs/root.toml.
+ * Wynik load(): tablica z kluczami name, path, subvolume, snapshot_dir oraz sekcjami timeline/number/space/rollback.
+##
+
+func configDir() {
+    $d = System.env("SNAPSHOT_MANAGER_CONFIG_DIR");
+    return ($d === null || $d === "") ? "/etc/snapshot-manager/configs" : $d;
+}
+
+func defaults() {
+    return [
+        "subvolume" => "/",
+        "snapshot_dir" => "",
+        "timeline" => [
+            "enabled" => true, "interval" => 3600, "min_age" => 1800,
+            "limit_hourly" => 5, "limit_daily" => 7, "limit_weekly" => 4, "limit_monthly" => 3, "limit_yearly" => 0
+        ],
+        "number" => ["enabled" => true, "min_age" => 1800, "limit" => 10, "limit_important" => 5],
+        "space" => ["min_free_percent" => 10, "max_delete" => 5],
+        "rollback" => ["mode" => "auto", "update_grub" => true, "purge_old" => true]
+    ];
+}
+
+func validName($name) {
+    if (!is_string($name) || $name === "" || strlen($name) > 64) { return false; }
+    foreach (chars($name) as $c) {
+        if (!(is_alnum($c) || $c === "-" || $c === "_" || $c === ".")) { return false; }
+    }
+    return !starts_with($name, ".");
+}
+
+func pathOf($name) { return configDir() . "/" . $name . ".toml"; }
+
+##
+ * Nazwy skonfigurowanych subwolumenów (posortowane).
+##
+func names() {
+    $dir = configDir();
+    $out = [];
+    if (!Directory.exists($dir)) { return $out; }
+    foreach (Directory.list($dir) as $f) {
+        if (ends_with($f, ".toml")) {
+            $n = substr($f, 0, strlen($f) - 5);
+            if (validName($n)) { $out[] = $n; }
+        }
+    }
+    return sort($out);
+}
+
+##
+ * Wybiera nazwę konfiguracji: podaną, "root", albo jedyną istniejącą.
+##
+func resolveName($requested) {
+    if ($requested !== null && $requested !== "") {
+        if (!validName($requested)) { throw new Exception("niepoprawna nazwa konfiguracji: " . $requested); }
+        return $requested;
+    }
+    $all = names();
+    if (count($all) === 0) { throw new Exception("brak konfiguracji w " . configDir() . " (utwórz: snapshot-manager create-config root /)"); }
+    if (in_array("root", $all)) { return "root"; }
+    if (count($all) === 1) { return $all[0]; }
+    throw new Exception("wybierz konfigurację opcją -c (dostępne: " . join($all, ", ") . ")");
+}
+
+func checkType($section, $key, $def, $val) {
+    $ok = true;
+    if (is_bool($def)) { $ok = is_bool($val); }
+    else if (is_int($def)) { $ok = is_int($val) && $val >= 0; }
+    else if (is_string($def)) { $ok = is_string($val); }
+    if (!$ok) {
+        throw new Exception("konfiguracja: klucz " . ($section === "" ? "" : $section . ".") . $key . " ma niepoprawny typ lub wartość");
+    }
+    return $val;
+}
+
+func mergeSection($section, $def, $user) {
+    $out = $def;
+    if (!is_array($user)) { return $out; }
+    foreach ($user as $k => $v) {
+        if (!has_key($def, $k)) { throw new Exception("konfiguracja: nieznany klucz " . $section . "." . $k); }
+        $out[$k] = checkType($section, $k, $def[$k], $v);
+    }
+    return $out;
+}
+
+func parse($name, $text, $path = "") {
+    $raw = Toml.decode($text);
+    $def = defaults();
+    $cfg = ["name" => $name, "path" => $path];
+    $cfg["subvolume"] = has_key($raw, "subvolume") ? $raw["subvolume"] : $def["subvolume"];
+    $cfg["snapshot_dir"] = has_key($raw, "snapshot_dir") ? $raw["snapshot_dir"] : "";
+    foreach ($raw as $k => $v) {
+        if ($k !== "subvolume" && $k !== "snapshot_dir" && !has_key($def, $k)) {
+            throw new Exception("konfiguracja: nieznany klucz " . $k);
+        }
+    }
+    foreach (["timeline", "number", "space", "rollback"] as $sec) {
+        $cfg[$sec] = mergeSection($sec, $def[$sec], has_key($raw, $sec) ? $raw[$sec] : []);
+    }
+    if (!is_string($cfg["subvolume"]) || !starts_with($cfg["subvolume"], "/")) {
+        throw new Exception("konfiguracja: subvolume musi być ścieżką bezwzględną");
+    }
+    $cfg["subvolume"] = sys.trimSlashRight($cfg["subvolume"]);
+    if (!is_string($cfg["snapshot_dir"])) { throw new Exception("konfiguracja: snapshot_dir musi być tekstem"); }
+    if ($cfg["snapshot_dir"] === "") {
+        $cfg["snapshot_dir"] = ($cfg["subvolume"] === "/" ? "" : $cfg["subvolume"]) . "/.snapshots";
+    } else if (!starts_with($cfg["snapshot_dir"], "/")) {
+        throw new Exception("konfiguracja: snapshot_dir musi być ścieżką bezwzględną");
+    }
+    $cfg["snapshot_dir"] = sys.trimSlashRight($cfg["snapshot_dir"]);
+    if (!in_array($cfg["rollback"]["mode"], ["auto", "swap", "set-default"])) {
+        throw new Exception("konfiguracja: rollback.mode to auto, swap albo set-default");
+    }
+    return $cfg;
+}
+
+func load($name) {
+    if (!validName($name)) { throw new Exception("niepoprawna nazwa konfiguracji: " . $name); }
+    $p = pathOf($name);
+    if (!File.exists($p)) { throw new Exception("brak konfiguracji \"" . $name . "\" (" . $p . ")"); }
+    try {
+        return parse($name, File.read($p), $p);
+    } catch (Exception $e) {
+        throw new Exception($p . ": " . $e->getMessage());
+    }
+}
+
+func loadAll() {
+    $out = [];
+    foreach (names() as $n) { $out[] = load($n); }
+    return $out;
+}
+
+func boolText($b) { return $b ? "true" : "false"; }
+
+##
+ * Tekst nowego pliku konfiguracyjnego (z komentarzami w osobnych liniach) dla create-config.
+##
+func render($subvolume, $snapshotDir) {
+    $d = defaults();
+    $t = $d["timeline"];
+    $n = $d["number"];
+    $s = $d["space"];
+    $r = $d["rollback"];
+    $o = "# Snapshot Manager — konfiguracja subwolumenu.\n";
+    $o .= "# Timer systemd uruchamia program co godzinę; zmiany działają od następnego uruchomienia.\n\n";
+    $o .= "subvolume = \"" . $subvolume . "\"\n";
+    if ($snapshotDir !== "") { $o .= "snapshot_dir = \"" . $snapshotDir . "\"\n"; }
+    else { $o .= "# snapshot_dir = \"" . ($subvolume === "/" ? "" : $subvolume) . "/.snapshots\"\n"; }
+    $o .= "\n# Automatyczne snapshoty w tle (cleanup = timeline).\n[timeline]\n";
+    $o .= "enabled = " . boolText($t["enabled"]) . "\n";
+    $o .= "# minimalny odstęp między snapshotami (s)\ninterval = " . $t["interval"] . "\n";
+    $o .= "# snapshot młodszy niż to nigdy nie jest usuwany (s)\nmin_age = " . $t["min_age"] . "\n";
+    $o .= "limit_hourly = " . $t["limit_hourly"] . "\n";
+    $o .= "limit_daily = " . $t["limit_daily"] . "\n";
+    $o .= "limit_weekly = " . $t["limit_weekly"] . "\n";
+    $o .= "limit_monthly = " . $t["limit_monthly"] . "\n";
+    $o .= "limit_yearly = " . $t["limit_yearly"] . "\n";
+    $o .= "\n# Snapshoty ręczne i pre/post z cleanup = number.\n[number]\n";
+    $o .= "enabled = " . boolText($n["enabled"]) . "\n";
+    $o .= "min_age = " . $n["min_age"] . "\n";
+    $o .= "limit = " . $n["limit"] . "\n";
+    $o .= "limit_important = " . $n["limit_important"] . "\n";
+    $o .= "\n# Awaryjne zwalnianie miejsca (0 = wyłączone).\n[space]\n";
+    $o .= "min_free_percent = " . $s["min_free_percent"] . "\n";
+    $o .= "# maks. liczba usunięć na jedno uruchomienie\nmax_delete = " . $s["max_delete"] . "\n";
+    $o .= "\n[rollback]\n";
+    $o .= "# auto | swap | set-default\nmode = \"" . $r["mode"] . "\"\n";
+    $o .= "update_grub = " . boolText($r["update_grub"]) . "\n";
+    $o .= "# po restarcie usuń poprzedni system (zostaje snapshot bezpieczeństwa)\npurge_old = " . boolText($r["purge_old"]) . "\n";
+    return $o;
+}
