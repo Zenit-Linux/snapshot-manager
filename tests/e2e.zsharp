@@ -1,0 +1,50 @@
+#!/bin/sh
+# Test end-to-end na prawdziwym btrfs (obraz loop). Wymaga roota, btrfs-progs, zsi.
+# Użycie: sudo sh tests/e2e.sh [ścieżka/do/zsi]
+ZSI="${1:-zsi}"; HERE=$(cd "$(dirname "$0")/.." && pwd)
+eval "$(sh "$HERE/tests/e2e-setup.sh")" || { echo "nie można przygotować btrfs (loop)"; exit 2; }
+trap 'sh "$HERE/tests/e2e-teardown.sh" "$T"' EXIT
+export SNAPSHOT_MANAGER_SHARE="$HERE/share"
+sm() { "$ZSI" "$HERE/src/main.zsharp" "$@"; }
+FAIL=0; N=0
+ok()  { N=$((N+1)); echo "PASS $1"; }
+bad() { N=$((N+1)); FAIL=$((FAIL+1)); echo "FAIL $1"; }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (jest: '$2', miało być: '$3')"; fi; }
+
+sm create-config t "$T/sys" >/dev/null; check "create-config" "$(test -f "$T/conf/t.toml" && echo tak)" tak
+S1=$(sm -c t create -d "pierwszy" --print-number); check "create zwraca numer" "$S1" 1
+check "snapshot jest tylko do odczytu" "$(btrfs subvolume show "$T/sys/.snapshots/1/snapshot" | grep -c readonly)" 1
+check "info.xml (format snappera)" "$(grep -c '<type>single</type>' "$T/sys/.snapshots/1/info.xml")" 1
+PRE=$(sm -c t create -t pre -d pre --print-number); POST=$(sm -c t create -t post -p "$PRE" -d post --print-number)
+check "pre/post" "$(sm -c t list --json | grep -c "\"pre_num\": $PRE")" 1
+sm -c t modify 1 -d "zmieniony" -i >/dev/null; check "modify" "$(sm -c t list | grep -c 'zmieniony')" 1
+sm -c t delete "$PRE-$POST" >/dev/null; check "delete zakres" "$(ls "$T/sys/.snapshots" | tr '\n' ' ')" "1 "
+check "dry-run nic nie tworzy" "$(sm -n -c t create -d x >/dev/null 2>&1; ls "$T/sys/.snapshots" | wc -l)" 1
+
+# cleanup z przesuwanym czasem
+B=$(date +%s)
+for h in 1 2 3 4 5 6 7 8; do SNAPSHOT_MANAGER_NOW=$((B+h*7200)) sm -c t timeline >/dev/null; done
+sed -i 's/^limit_hourly = .*/limit_hourly = 2/; s/^limit_daily = .*/limit_daily = 0/; s/^limit_weekly = .*/limit_weekly = 0/; s/^limit_monthly = .*/limit_monthly = 0/' "$T/conf/t.toml"
+SNAPSHOT_MANAGER_NOW=$((B+9*7200)) sm -c t cleanup timeline >/dev/null
+check "timeline: zostają 2 + ważny" "$(sm -c t list --json | grep -c '"num"')" 3
+check "ważny snapshot przetrwał cleanup" "$(test -d "$T/sys/.snapshots/1/snapshot" && echo tak)" tak
+
+# rollback (swap)
+echo v1 > "$T/sys/marker"; G=$(sm -c t create -d dobry --print-number)
+echo v2 > "$T/sys/marker"; echo x > "$T/sys/nowy"
+sm -c t rollback "$G" -y >/dev/null; check "rollback: exit 0" "$?" 0
+check "rollback: nowy @ ma stan ze snapshotu" "$(cat "$T/top/@/marker")" v1
+check "rollback: plik spoza snapshotu zniknął" "$(test -e "$T/top/@/nowy" && echo jest || echo brak)" brak
+check "rollback: stary system zachowany" "$(cat "$T"/top/@.before-rollback-*/marker)" v2
+check "rollback: subvolid usunięty z fstab" "$(grep -c subvolid "$T/top/@/etc/fstab")" 0
+check "rollback: snapshot bezpieczeństwa" "$(sm -c t list | grep -c 'Przed rollbackiem')" 1
+sm -c t cleanup number >/dev/null; check "purge nie rusza działającego systemu" "$(ls -d "$T"/top/@.before-rollback-* | wc -l)" 1
+umount "$T/sys/.snapshots"; umount "$T/sys"; mount -o subvol=@ "$DEV" "$T/sys"; mount -o subvol=@snapshots "$DEV" "$T/sys/.snapshots"
+check "po 'restarcie' system = snapshot" "$(cat "$T/sys/marker")" v1
+sm -c t cleanup number >/dev/null; check "purge usuwa stary system po restarcie" "$(ls -d "$T"/top/@.before-rollback-* 2>/dev/null | wc -l)" 0
+
+# rollback do działającego/nieistniejącego
+check "rollback do nieistniejącego kończy się błędem" "$(sm -c t rollback 999 -y >/dev/null 2>&1; echo $?)" 1
+check "zła nazwa konfiguracji odrzucona" "$(sm -c ../x list >/dev/null 2>&1; echo $?)" 1
+
+echo "$((N-FAIL))/$N testów OK"; [ "$FAIL" -eq 0 ]
