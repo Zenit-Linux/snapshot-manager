@@ -1,0 +1,96 @@
+namespace btrfs;
+
+import Std.Os;
+import sys;
+
+##
+ * btrfs — cienka warstwa nad poleceniami `btrfs`, `findmnt`, `mount`, `df`.
+##
+
+func fsType($path) {
+    $r = sys.run("stat", ["-f", "-c", "%T", $path]);
+    if ($r["status"] !== 0) { return ""; }
+    return trim($r["stdout"]);
+}
+
+func isBtrfs($path) { return fsType($path) === "btrfs"; }
+
+func isSubvolume($path) {
+    $r = sys.run(sys.btrfsBin(), ["subvolume", "show", $path]);
+    return $r["status"] === 0;
+}
+
+##
+ * Wynik `btrfs subvolume show`: ["path" => ścieżka względem korzenia systemu plików, "id" => int, "uuid", "readonly" => bool].
+##
+func showSubvolume($path) {
+    $out = sys.btrfs(["subvolume", "show", $path]);
+    $lines = split($out, "\n");
+    $res = ["path" => trim($lines[0]), "id" => 0, "uuid" => "", "readonly" => false];
+    foreach ($lines as $l) {
+        $t = trim($l);
+        if (starts_with($t, "Subvolume ID:")) { $res["id"] = intval(trim(substr($t, 13))); }
+        else if (starts_with($t, "UUID:")) { $res["uuid"] = trim(substr($t, 5)); }
+        else if (starts_with($t, "Flags:")) { $res["readonly"] = contains($t, "readonly"); }
+    }
+    if ($res["path"] === "/") { $res["path"] = ""; }
+    return $res;
+}
+
+func createSnapshot($source, $dest, $readonly) {
+    $args = ["subvolume", "snapshot"];
+    if ($readonly) { $args[] = "-r"; }
+    $args[] = $source;
+    $args[] = $dest;
+    return sys.btrfsMutate($args);
+}
+
+func createSubvolume($path) { return sys.btrfsMutate(["subvolume", "create", $path]); }
+
+func deleteSubvolume($path) { return sys.btrfsMutate(["subvolume", "delete", $path]); }
+
+func setDefault($id, $mountpoint) { return sys.btrfsMutate(["subvolume", "set-default", strval($id), $mountpoint]); }
+
+func syncFs($path) {
+    $r = sys.run(sys.btrfsBin(), ["filesystem", "sync", $path]);
+    return $r["status"] === 0;
+}
+
+##
+ * Informacje o montowaniu ścieżki: ["target","source","fsroot","fstype","options"]. `source` bez części [/subwolumen].
+##
+func mountInfo($path) {
+    $r = sys.run("findmnt", ["-n", "-r", "-o", "TARGET,SOURCE,FSROOT,FSTYPE,OPTIONS", "-T", $path]);
+    if ($r["status"] !== 0) { throw new Exception("findmnt nie zna ścieżki " . $path); }
+    $f = split(trim(sys.firstLine($r["stdout"])), " ");
+    if (count($f) < 5) { throw new Exception("nieoczekiwany wynik findmnt dla " . $path); }
+    $src = $f[1];
+    $br = index_of($src, "[");
+    if ($br > 0) { $src = substr($src, 0, $br); }
+    return ["target" => $f[0], "source" => $src, "fsroot" => $f[2], "fstype" => $f[3], "options" => $f[4]];
+}
+
+func mountOption($options, $name) {
+    foreach (split($options, ",") as $o) {
+        if ($o === $name) { return true; }
+        if (starts_with($o, $name . "=")) { return substr($o, strlen($name) + 1); }
+    }
+    return null;
+}
+
+##
+ * Wolne miejsce na systemie plików ścieżki: ["avail" => bajty, "size" => bajty, "percent" => int (wolne %)].
+##
+func space($path) {
+    $r = sys.run("df", ["-B1", "--output=avail,size", $path]);
+    if ($r["status"] !== 0) { return ["avail" => 0, "size" => 0, "percent" => 100]; }
+    $lines = split(trim($r["stdout"]), "\n");
+    $f = [];
+    foreach (split(trim($lines[count($lines) - 1]), " ") as $x) { if ($x !== "") { $f[] = $x; } }
+    if (count($f) < 2 || !sys.isNumber($f[0]) || !sys.isNumber($f[1]) || intval($f[1]) === 0) {
+        return ["avail" => 0, "size" => 0, "percent" => 100];
+    }
+    $avail = intval($f[0]);
+    $size = intval($f[1]);
+    return ["avail" => $avail, "size" => $size, "percent" => sys.idiv($avail * 100, $size)];
+}
