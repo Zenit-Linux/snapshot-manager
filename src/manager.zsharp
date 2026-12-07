@@ -1,0 +1,191 @@
+namespace manager;
+
+import Std.Os;
+import Std.Path;
+import sys;
+import store;
+import btrfs;
+
+##
+ * manager — tworzenie, usuwanie, modyfikacja i lista snapshotów jednej konfiguracji.
+##
+
+func validType($t) { return in_array($t, ["single", "pre", "post"]); }
+func validCleanup($c) { return in_array($c, ["", "number", "timeline"]); }
+
+##
+ * Normalizuje opcje create(): wartości domyślne i walidacja.
+##
+func normalizeOpts($o) {
+    $r = [
+        "type" => "single", "pre_num" => 0, "description" => "", "cleanup" => "", "important" => false, "userdata" => []
+    ];
+    foreach ($o as $k => $v) {
+        if (!has_key($r, $k)) { throw new Exception("nieznana opcja snapshotu: " . $k); }
+        $r[$k] = $v;
+    }
+    if (!validType($r["type"])) { throw new Exception("typ snapshotu: single, pre albo post"); }
+    if (!validCleanup($r["cleanup"])) { throw new Exception("cleanup: number, timeline albo none"); }
+    if (!is_string($r["description"])) { throw new Exception("opis musi być tekstem"); }
+    if (strlen($r["description"]) > 1024) { throw new Exception("opis jest za długi (maks. 1024 bajty)"); }
+    if ($r["important"]) { $r["userdata"]["important"] = "yes"; }
+    return $r;
+}
+
+func requireSetup($cfg) {
+    if (!Directory.exists($cfg["subvolume"])) { throw new Exception("brak ścieżki " . $cfg["subvolume"]); }
+    if (!btrfs.isBtrfs($cfg["subvolume"])) { throw new Exception($cfg["subvolume"] . " nie leży na btrfs"); }
+    if (!btrfs.isSubvolume($cfg["subvolume"])) { throw new Exception($cfg["subvolume"] . " nie jest subwolumenem btrfs"); }
+    if (!Directory.exists($cfg["snapshot_dir"])) {
+        throw new Exception("brak katalogu snapshotów " . $cfg["snapshot_dir"] . " (snapshot-manager create-config " . $cfg["name"] . " " . $cfg["subvolume"] . ")");
+    }
+    return null;
+}
+
+##
+ * Tworzy snapshot tylko do odczytu. Zwraca strukturę snapshotu (z numerem).
+##
+func create($cfg, $opts = []) {
+    $o = normalizeOpts($opts);
+    sys.requireRoot();
+    requireSetup($cfg);
+    if ($o["type"] === "post") {
+        if (!store.exists($cfg, $o["pre_num"])) { throw new Exception("snapshot pre #" . $o["pre_num"] . " nie istnieje"); }
+        if (store.read($cfg, $o["pre_num"])["type"] !== "pre") { throw new Exception("#" . $o["pre_num"] . " nie jest snapshotem typu pre"); }
+    } else {
+        $o["pre_num"] = 0;
+    }
+    if ($o["type"] !== "single" && $o["cleanup"] === "") { $o["cleanup"] = "number"; }
+
+    if (sys.isDry()) {
+        $n = store.nextNum($cfg);
+        eecho("[dry-run] btrfs subvolume snapshot -r " . $cfg["subvolume"] . " " . store.snapPath($cfg, $n));
+        return store.newSnapshot($n, $o["type"], sys.nowSeconds(), $o["description"], $o["cleanup"], $o["pre_num"], $o["userdata"]);
+    }
+
+    $lock = sys.lockAcquire($cfg["name"]);
+    $num = 0;
+    try {
+        $num = store.nextNum($cfg);
+        Directory.create(store.numDir($cfg, $num));
+        btrfs.createSnapshot($cfg["subvolume"], store.snapPath($cfg, $num), true);
+        $s = store.newSnapshot($num, $o["type"], sys.nowSeconds(), $o["description"], $o["cleanup"], $o["pre_num"], $o["userdata"]);
+        store.write($cfg, $s);
+        sys.lockRelease($lock);
+        return $s;
+    } catch (Exception $e) {
+        if ($num > 0) { Os.removeAll(store.numDir($cfg, $num)); }
+        sys.lockRelease($lock);
+        throw $e;
+    }
+}
+
+##
+ * Numer snapshotu, z którego system jest aktualnie uruchomiony (układ snapper/openSUSE po rollbacku), albo 0.
+##
+func activeNum($cfg) {
+    try {
+        $mi = btrfs.mountInfo($cfg["subvolume"]);
+    } catch (Exception $e) { return 0; }
+    $parts = split($mi["fsroot"], "/");
+    $n = count($parts);
+    if ($n >= 3 && $parts[$n - 1] === "snapshot" && sys.isNumber($parts[$n - 2]) && $parts[$n - 3] === Path.basename($cfg["snapshot_dir"])) {
+        return intval($parts[$n - 2]);
+    }
+    return 0;
+}
+
+##
+ * Usuwa snapshot. Odmawia usunięcia snapshotu, z którego działa system.
+##
+func delete($cfg, $num) {
+    sys.requireRoot();
+    if (!store.exists($cfg, $num)) { throw new Exception("snapshot #" . $num . " nie istnieje"); }
+    if (activeNum($cfg) === $num) { throw new Exception("snapshot #" . $num . " jest aktualnie uruchomionym systemem — nie można go usunąć"); }
+    if (sys.isDry()) {
+        eecho("[dry-run] btrfs subvolume delete " . store.snapPath($cfg, $num));
+        return null;
+    }
+    $lock = sys.lockAcquire($cfg["name"]);
+    try {
+        $sp = store.snapPath($cfg, $num);
+        if (Directory.exists($sp)) { btrfs.deleteSubvolume($sp); }
+        Os.removeAll(store.numDir($cfg, $num));
+        sys.lockRelease($lock);
+    } catch (Exception $e) {
+        sys.lockRelease($lock);
+        throw $e;
+    }
+    return null;
+}
+
+##
+ * Zmienia opis / cleanup / flagę important. Klucze $changes: description, cleanup, important (bool).
+##
+func modify($cfg, $num, $changes) {
+    sys.requireRoot();
+    $s = store.read($cfg, $num);
+    foreach ($changes as $k => $v) {
+        if ($k === "description") {
+            if (!is_string($v) || strlen($v) > 1024) { throw new Exception("niepoprawny opis"); }
+            $s["description"] = $v;
+        } else if ($k === "cleanup") {
+            if (!validCleanup($v)) { throw new Exception("cleanup: number, timeline albo none"); }
+            $s["cleanup"] = $v;
+        } else if ($k === "important") {
+            if ($v) { $s["userdata"]["important"] = "yes"; }
+            else {
+                $ud = [];
+                foreach ($s["userdata"] as $uk => $uv) { if ($uk !== "important") { $ud[$uk] = $uv; } }
+                $s["userdata"] = $ud;
+            }
+        } else {
+            throw new Exception("nieznana zmiana: " . $k);
+        }
+    }
+    if (!sys.isDry()) { store.write($cfg, $s); }
+    return $s;
+}
+
+##
+ * "3", "3-5", "1,4-6" => lista liczb całkowitych (bez duplikatów, rosnąco).
+##
+func parseRange($text) {
+    $out = [];
+    foreach (split($text, ",") as $part) {
+        $p = trim($part);
+        if ($p === "") { continue; }
+        $dash = index_of($p, "-");
+        if ($dash < 0) {
+            if (!sys.isNumber($p)) { throw new Exception("niepoprawny numer snapshotu: " . $p); }
+            $out[] = intval($p);
+        } else {
+            $a = substr($p, 0, $dash);
+            $b = substr($p, $dash + 1);
+            if (!sys.isNumber($a) || !sys.isNumber($b) || intval($a) > intval($b)) { throw new Exception("niepoprawny zakres: " . $p); }
+            if (intval($b) - intval($a) > 10000) { throw new Exception("zakres zbyt duży: " . $p); }
+            for ($i = intval($a); $i <= intval($b); $i++) { $out[] = $i; }
+        }
+    }
+    $seen = [];
+    $uniq = [];
+    foreach ($out as $n) {
+        if (!has_key($seen, strval($n))) { $seen[strval($n)] = true; $uniq[] = $n; }
+    }
+    return sort($uniq);
+}
+
+##
+ * Tworzy snapshot "timeline", jeśli od poprzedniego minęło co najmniej timeline.interval sekund. Zwraca snapshot albo null.
+##
+func timelineIfDue($cfg) {
+    $t = $cfg["timeline"];
+    if (!$t["enabled"]) { return null; }
+    $last = 0;
+    foreach (store.all($cfg) as $s) {
+        if ($s["cleanup"] === "timeline" && $s["date"] > $last) { $last = $s["date"]; }
+    }
+    $now = sys.nowSeconds();
+    if ($last > 0 && $now - $last < $t["interval"]) { return null; }
+    return create($cfg, ["type" => "single", "description" => "timeline", "cleanup" => "timeline"]);
+}
