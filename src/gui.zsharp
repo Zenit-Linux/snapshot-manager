@@ -1,0 +1,319 @@
+namespace gui;
+
+import Std.Os;
+import Std.Net;
+import Std.Json;
+import Std.Path;
+import sys;
+import config;
+import store;
+import btrfs;
+import manager;
+import cleanup;
+import rollback;
+
+##
+ * gui — graficzny interfejs w przeglądarce. Z# nie ma natywnego toolkitu GUI, więc program (jako root) wystawia
+ * stronę na 127.0.0.1 i otwiera ją w przeglądarce użytkownika.
+ *
+ * Zabezpieczenia (serwer ma uprawnienia roota!):
+ *   - nasłuch wyłącznie na 127.0.0.1,
+ *   - adres startowy zawiera jednorazowy klucz (?k=…), wymieniany na ciasteczko sesji HttpOnly + SameSite=Strict,
+ *   - nagłówek Host musi być 127.0.0.1:PORT albo localhost:PORT (ochrona przed DNS rebinding),
+ *   - żądania POST wymagają nagłówka X-SM-CSRF (token znany tylko stronie po zalogowaniu) i zgodnego Origin,
+ *   - statyczne pliki tylko z białej listy, CSP bez inline-skryptów.
+##
+
+func randomHex($bytes) {
+    $r = Process.run("sh", ["-c", "head -c " . $bytes . " /dev/urandom | od -An -tx1 | tr -d ' \\n'"]);
+    $h = trim($r["stdout"]);
+    if ($r["status"] !== 0 || strlen($h) !== $bytes * 2) { throw new Exception("nie można wygenerować losowego klucza"); }
+    return $h;
+}
+
+func shareDir() {
+    $cands = [];
+    $e = System.env("SNAPSHOT_MANAGER_SHARE");
+    if ($e !== null && $e !== "") { $cands[] = $e; }
+    $cands[] = "/usr/share/snapshot-manager";
+    $self = System.args()[0];
+    $cands[] = Path.dirname(Path.dirname(Path.absolute($self))) . "/share";
+    foreach ($cands as $c) { if (File.exists($c . "/gui/index.html")) { return $c . "/gui"; } }
+    throw new Exception("nie znaleziono plików GUI (share/gui/index.html); ustaw SNAPSHOT_MANAGER_SHARE");
+}
+
+func cookieValue($req, $name) {
+    if (!has_key($req["headers"], "cookie")) { return null; }
+    foreach (split($req["headers"]["cookie"], ";") as $c) {
+        $p = trim($c);
+        if (starts_with($p, $name . "=")) { return substr($p, strlen($name) + 1); }
+    }
+    return null;
+}
+
+func secHeaders($ctype) {
+    return [
+        "Content-Type" => $ctype, "Cache-Control" => "no-store", "X-Content-Type-Options" => "nosniff",
+        "X-Frame-Options" => "DENY", "Referrer-Policy" => "no-referrer",
+        "Content-Security-Policy" => "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    ];
+}
+
+func jsonResponse($status, $data) {
+    return Net.response($status, secHeaders("application/json; charset=utf-8"), Json.encode($data));
+}
+
+func errorResponse($status, $msg) { return jsonResponse($status, ["ok" => false, "error" => $msg]); }
+
+func textPage($status, $text) { return Net.response($status, secHeaders("text/plain; charset=utf-8"), $text); }
+
+# ───────────── logika API ─────────────
+
+func snapToJson($s, $active) {
+    return [
+        "num" => $s["num"], "type" => $s["type"], "pre_num" => $s["pre_num"], "date" => $s["date"], "date_text" => sys.formatLocal($s["date"]),
+        "description" => $s["description"], "cleanup" => $s["cleanup"], "important" => store.isImportant($s), "active" => $active
+    ];
+}
+
+func apiConfigs() {
+    $out = [];
+    foreach (config.loadAll() as $c) {
+        $sp = Directory.exists($c["snapshot_dir"]) ? btrfs.space($c["snapshot_dir"]) : ["avail" => 0, "size" => 0, "percent" => 0];
+        $out[] = [
+            "name" => $c["name"], "subvolume" => $c["subvolume"], "snapshot_dir" => $c["snapshot_dir"],
+            "free_percent" => $sp["percent"], "free_text" => sys.humanSize($sp["avail"]) . " z " . sys.humanSize($sp["size"]),
+            "ready" => Directory.exists($c["snapshot_dir"])
+        ];
+    }
+    return ["ok" => true, "version" => sys.version(), "configs" => $out];
+}
+
+func apiSnapshots($name) {
+    $cfg = config.load($name);
+    $active = manager.activeNum($cfg);
+    $out = [];
+    foreach (store.all($cfg) as $s) { $out = array_append($out, snapToJson($s, $s["num"] === $active)); }
+    return ["ok" => true, "snapshots" => $out];
+}
+
+func array_append($arr, $v) { $arr[] = $v; return $arr; }
+
+func needInt($body, $key) {
+    if (!has_key($body, $key) || !is_int($body[$key]) || $body[$key] < 1) { throw new Exception("brak poprawnego pola " . $key); }
+    return $body[$key];
+}
+
+func cleanupOf($v) {
+    if ($v === null || $v === "none" || $v === "") { return ""; }
+    return $v;
+}
+
+func handleApi($path, $body) {
+    if ($path === "/api/configs") { return apiConfigs(); }
+    if ($path === "/api/snapshots") { return apiSnapshots($body["config"] ?? null); }
+    $cfg = config.load(config.resolveName($body["config"] ?? null));
+    if ($path === "/api/create") {
+        $s = manager.create($cfg, [
+            "type" => "single", "description" => $body["description"] ?? "", "cleanup" => cleanupOf($body["cleanup"] ?? null),
+            "important" => ($body["important"] ?? false) === true
+        ]);
+        return ["ok" => true, "num" => $s["num"]];
+    }
+    if ($path === "/api/delete") {
+        if (!has_key($body, "nums") || !is_array($body["nums"])) { throw new Exception("brak pola nums"); }
+        $done = [];
+        $errors = [];
+        foreach ($body["nums"] as $n) {
+            if (!is_int($n)) { throw new Exception("niepoprawny numer"); }
+            try { manager.delete($cfg, $n); $done[] = $n; } catch (Exception $e) { $errors[] = "#" . $n . ": " . $e->getMessage(); }
+        }
+        return ["ok" => count($errors) === 0, "deleted" => $done, "error" => join($errors, "; ")];
+    }
+    if ($path === "/api/modify") {
+        $ch = [];
+        if (has_key($body, "description")) { $ch["description"] = $body["description"]; }
+        if (has_key($body, "cleanup")) { $ch["cleanup"] = cleanupOf($body["cleanup"]); }
+        if (has_key($body, "important")) { $ch["important"] = $body["important"] === true; }
+        manager.modify($cfg, needInt($body, "num"), $ch);
+        return ["ok" => true];
+    }
+    if ($path === "/api/cleanup") {
+        $done = cleanup.run($cfg, "all");
+        $purged = rollback.purgeOld($cfg);
+        return ["ok" => true, "deleted" => $done, "purged" => $purged];
+    }
+    if ($path === "/api/rollback/plan") {
+        $p = rollback.plan($cfg, needInt($body, "num"), $body["mode"] ?? null);
+        return [
+            "ok" => true, "mode" => $p["mode"], "steps" => $p["steps"], "warnings" => $p["warnings"],
+            "snapshot" => snapToJson($p["snapshot"], false)
+        ];
+    }
+    if ($path === "/api/rollback") {
+        if (($body["confirm"] ?? false) !== true) { throw new Exception("wymagane potwierdzenie"); }
+        $r = rollback.execute($cfg, needInt($body, "num"), $body["mode"] ?? null);
+        return ["ok" => true, "mode" => $r["mode"], "safety" => $r["safety"], "message" => $r["message"]];
+    }
+    return null;
+}
+
+# ───────────── serwer ─────────────
+
+class Session {
+    public $nonce;
+    public $token = "";
+    public $csrf;
+    public $port;
+    public $dir;
+    public $quit = false;
+    public function __construct($port, $dir) {
+        $this->port = $port;
+        $this->dir = $dir;
+        $this->nonce = randomHex(24);
+        $this->csrf = randomHex(24);
+    }
+}
+
+func hostOk($req, $port) {
+    if (!has_key($req["headers"], "host")) { return false; }
+    $h = $req["headers"]["host"];
+    return $h === "127.0.0.1:" . $port || $h === "localhost:" . $port;
+}
+
+func originOk($req, $port) {
+    if (!has_key($req["headers"], "origin")) { return true; }
+    $o = $req["headers"]["origin"];
+    return $o === "http://127.0.0.1:" . $port || $o === "http://localhost:" . $port;
+}
+
+func staticFile($s, $name, $ctype) {
+    $p = $s->dir . "/" . $name;
+    if (!File.exists($p)) { return textPage(404, "brak pliku"); }
+    return Net.response(200, secHeaders($ctype), File.read($p));
+}
+
+func authed($s, $req) {
+    $c = cookieValue($req, "sm_session");
+    return $c !== null && $s->token !== "" && $c === $s->token;
+}
+
+func route($s, $req) {
+    if (!hostOk($req, $s->port)) { return textPage(403, "niedozwolony nagłówek Host"); }
+    $path = $req["path"];
+    $method = $req["method"];
+
+    if ($method === "GET" && $path === "/" && has_key($req["params"], "k")) {
+        if ($s->token === "" && $req["params"]["k"] === $s->nonce) {
+            $s->token = randomHex(24);
+            $h = secHeaders("text/plain; charset=utf-8");
+            $h["Set-Cookie"] = "sm_session=" . $s->token . "; Path=/; HttpOnly; SameSite=Strict";
+            $h["Location"] = "/";
+            return Net.response(303, $h, "");
+        }
+        return textPage(403, "Ten adres został już użyty. Uruchom ponownie: snapshot-manager gui");
+    }
+    if (!authed($s, $req)) {
+        return textPage(403, "Brak dostępu. Otwórz adres wypisany przez 'snapshot-manager gui' w terminalu.");
+    }
+    if ($method === "GET") {
+        if ($path === "/") { return staticFile($s, "index.html", "text/html; charset=utf-8"); }
+        if ($path === "/app.css") { return staticFile($s, "app.css", "text/css; charset=utf-8"); }
+        if ($path === "/app.js") { return staticFile($s, "app.js", "application/javascript; charset=utf-8"); }
+        if ($path === "/api/session") { return jsonResponse(200, ["ok" => true, "csrf" => $s->csrf]); }
+        return textPage(404, "nie znaleziono");
+    }
+    if ($method !== "POST") { return textPage(405, "metoda niedozwolona"); }
+    if (!originOk($req, $s->port)) { return errorResponse(403, "niedozwolony Origin"); }
+    if (!has_key($req["headers"], "x-sm-csrf") || $req["headers"]["x-sm-csrf"] !== $s->csrf) { return errorResponse(403, "zły token CSRF"); }
+    if ($path === "/api/quit") { $s->quit = true; return jsonResponse(200, ["ok" => true]); }
+    $body = [];
+    if (trim($req["body"]) !== "") {
+        try { $body = Json.decode($req["body"]); } catch (Exception $e) { return errorResponse(400, "niepoprawny JSON"); }
+        if (!is_array($body)) { return errorResponse(400, "oczekiwano obiektu JSON"); }
+    }
+    try {
+        $r = handleApi($path, $body);
+        if ($r === null) { return errorResponse(404, "nieznany endpoint"); }
+        return jsonResponse(200, $r);
+    } catch (Exception $e) {
+        return errorResponse(200, $e->getMessage());
+    }
+}
+
+func listenFree($port) {
+    for ($p = $port; $p < $port + 20; $p++) {
+        try { return [Net.listen("127.0.0.1", $p), $p]; } catch (Exception $e) { }
+    }
+    throw new Exception("nie można otworzyć portu " . $port . "–" . ($port + 19) . " na 127.0.0.1");
+}
+
+##
+ * Uruchamia serwer GUI (blokuje do zamknięcia strony przyciskiem „Zakończ” lub Ctrl+C). Wymaga roota.
+##
+func serve($port, $open, $desktopEnv = null) {
+    sys.requireRoot();
+    $dir = shareDir();
+    $l = listenFree($port);
+    $listener = $l[0];
+    $s = new Session($l[1], $dir);
+    $url = "http://127.0.0.1:" . $s->port . "/?k=" . $s->nonce;
+    eecho("Snapshot Manager GUI: " . $url);
+    eecho("(adres działa jeden raz; Ctrl+C lub przycisk „Zakończ” w przeglądarce zamyka serwer)");
+    if ($open) { openBrowserReal($url, $desktopEnv); }
+    while (!$s->quit) {
+        $conn = Net.accept($listener);
+        $h = $conn["handle"];
+        Net.setTimeout($h, 1500);
+        try {
+            $req = Net.readRequest($h);
+            if ($req !== null) {
+                $res = null;
+                try { $res = route($s, $req); }
+                catch (Exception $e) { $res = textPage(500, "błąd wewnętrzny"); sys.warn($e->getMessage()); }
+                Net.writeResponse($h, $res);
+            }
+        } catch (Exception $e) {
+            try { Net.writeResponse($h, textPage(400, "Bad Request")); } catch (Exception $e2) { }
+        }
+        Net.close($h);
+    }
+    Net.close($listener);
+    eecho("GUI zamknięte.");
+    return 0;
+}
+
+func openBrowserReal($url, $desktopEnv) {
+    $uid = System.env("PKEXEC_UID") ?? System.env("SUDO_UID");
+    if ($uid === null || !sys.isNumber($uid) || !sys.commandExists("runuser") || !sys.commandExists("xdg-open")) { return false; }
+    $user = trim(sys.run("id", ["-nu", $uid])["stdout"]);
+    if ($user === "") { return false; }
+    $envs = [];
+    $allowed = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+    if ($desktopEnv !== null) {
+        foreach ($allowed as $k) { if (has_key($desktopEnv, $k)) { $envs[] = $k . "=" . $desktopEnv[$k]; } }
+    }
+    # w tle, aby nie blokować serwera; adres przekazany jako argument pozycyjny (bez interpretacji przez powłokę)
+    $args = ["-c", "u=\"$1\"; url=\"$2\"; shift 2; runuser -u \"$u\" -- env \"$@\" xdg-open \"$url\" >/dev/null 2>&1 &", "sh", $user, $url];
+    foreach ($envs as $e) { $args[] = $e; }
+    sys.run("sh", $args);
+    return true;
+}
+
+##
+ * Ponownie uruchamia GUI przez pkexec (jeśli nie jesteśmy rootem). Zwraca kod wyjścia.
+##
+func relaunchAsRoot($port, $open) {
+    $bin = System.env("SNAPSHOT_MANAGER_BIN");
+    if ($bin === null || $bin === "" || !sys.commandExists("pkexec")) {
+        throw new Exception("GUI wymaga roota: uruchom `sudo snapshot-manager gui` (pkexec/zainstalowany pakiet uruchamia je z menu)");
+    }
+    $env = [];
+    foreach (["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] as $k) {
+        $v = System.env($k);
+        if ($v !== null && $v !== "") { $env[$k] = $v; }
+    }
+    $args = [$bin, "gui", "--port", strval($port), "--desktop-env", Json.encode($env)];
+    if (!$open) { $args[] = "--no-browser"; }
+    return Os.exec("pkexec", $args);
+}
