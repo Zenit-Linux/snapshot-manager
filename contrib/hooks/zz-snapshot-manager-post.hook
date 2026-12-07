@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Snapshot Manager: snapshot po transakcji
+When = PostTransaction
+Exec = /usr/share/snapshot-manager/hooks/sm-hook.sh post pacman
