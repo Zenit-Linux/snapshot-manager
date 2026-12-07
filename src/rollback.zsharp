@@ -1,0 +1,334 @@
+namespace rollback;
+
+import Std.Os;
+import Std.Json;
+import Std.Time;
+import sys;
+import store;
+import manager;
+import btrfs;
+
+##
+ * rollback — „zrób z tego snapshotu system”. Dwa tryby (wybierane automatycznie wg /etc/fstab):
+ *
+ *   swap         fstab montuje subwolumen po nazwie (subvol=/@ — Garuda, Arch, Ubuntu).
+ *                Montujemy korzeń btrfs (subvolid=5), robimy z snapshotu zapisywalną kopię, zmieniamy nazwy:
+ *                  @ -> @.before-rollback-<data>   oraz   kopia -> @
+ *                Nazwa @ się nie zmienia, więc fstab, GRUB i initramfs działają bez zmian.
+ *   set-default  fstab nie wskazuje subwolumenu (openSUSE): tworzymy zapisywalny snapshot i ustawiamy go jako domyślny
+ *                subwolumen (btrfs subvolume set-default), jak robi to snapper rollback.
+ *
+ * Przed zmianą zawsze powstaje snapshot bezpieczeństwa ("Przed rollbackiem do #N"). Zmiana działa po restarcie.
+##
+
+func stateDir() {
+    $d = System.env("SNAPSHOT_MANAGER_STATE_DIR");
+    return ($d === null || $d === "") ? "/var/lib/snapshot-manager" : $d;
+}
+
+func fstabPath() {
+    $d = System.env("SNAPSHOT_MANAGER_FSTAB");
+    return ($d === null || $d === "") ? "/etc/fstab" : $d;
+}
+
+func fields($line) {
+    $out = [];
+    foreach (split(replace($line, "\t", " "), " ") as $f) { if ($f !== "") { $out[] = $f; } }
+    return $out;
+}
+
+##
+ * Wpis fstab dla punktu montowania: ["device","mount","type","options"] albo null.
+##
+func fstabEntry($mountpoint, $path = null) {
+    $p = $path === null ? fstabPath() : $path;
+    if (!File.exists($p)) { return null; }
+    foreach (split(File.read($p), "\n") as $raw) {
+        $l = trim($raw);
+        if ($l === "" || starts_with($l, "#")) { continue; }
+        $f = fields($l);
+        if (count($f) >= 4 && sys.trimSlashRight($f[1]) === $mountpoint) {
+            return ["device" => $f[0], "mount" => $f[1], "type" => $f[2], "options" => $f[3]];
+        }
+    }
+    return null;
+}
+
+##
+ * "swap" albo "set-default" — zależnie od konfiguracji i wpisu w fstab.
+##
+func detectMode($cfg, $requested = null) {
+    $mode = ($requested !== null && $requested !== "") ? $requested : $cfg["rollback"]["mode"];
+    if (!in_array($mode, ["auto", "swap", "set-default"])) { throw new Exception("tryb rollbacku: auto, swap albo set-default"); }
+    if ($mode !== "auto") { return $mode; }
+    $e = fstabEntry($cfg["subvolume"]);
+    if ($e === null) {
+        throw new Exception("brak wpisu dla " . $cfg["subvolume"] . " w " . fstabPath() . " — wskaż tryb: --mode swap lub --mode set-default");
+    }
+    if ($e["type"] !== "btrfs") { throw new Exception("wpis fstab dla " . $cfg["subvolume"] . " nie jest btrfs"); }
+    $sv = btrfs.mountOption($e["options"], "subvol");
+    $id = btrfs.mountOption($e["options"], "subvolid");
+    if (($sv !== null && $sv !== true && $sv !== "/") || ($id !== null && $id !== true && $id !== "5")) { return "swap"; }
+    return "set-default";
+}
+
+func nowStamp() { return Time.format(Time.fromUnix(sys.nowSeconds(), 0), "%Y%m%d-%H%M%S"); }
+
+func relPath($fsroot) {
+    $p = $fsroot;
+    while (starts_with($p, "/")) { $p = substr($p, 1); }
+    return $p;
+}
+
+##
+ * Plan rollbacku do snapshotu $num: ["mode","num","snapshot","steps"=>[...],"warnings"=>[...]]. Rzuca wyjątek, gdy rollback jest niemożliwy.
+##
+func plan($cfg, $num, $requestedMode = null) {
+    $snap = store.read($cfg, $num);
+    if (!Directory.exists(store.snapPath($cfg, $num))) { throw new Exception("snapshot #" . $num . " nie ma subwolumenu (uszkodzony wpis)"); }
+    if (manager.activeNum($cfg) === $num) { throw new Exception("system już działa ze snapshotu #" . $num); }
+    if (!btrfs.isBtrfs($cfg["subvolume"])) { throw new Exception($cfg["subvolume"] . " nie leży na btrfs"); }
+    $mode = detectMode($cfg, $requestedMode);
+    $warnings = [];
+    $steps = [];
+    $steps[] = "snapshot bezpieczeństwa bieżącego stanu (\"Przed rollbackiem do #" . $num . "\")";
+
+    if ($mode === "swap") {
+        $mi = btrfs.mountInfo($cfg["subvolume"]);
+        if ($mi["target"] !== $cfg["subvolume"]) { throw new Exception($cfg["subvolume"] . " nie jest punktem montowania (tryb swap wymaga osobnego montowania)"); }
+        $rel = relPath($mi["fsroot"]);
+        if ($rel === "") { throw new Exception($cfg["subvolume"] . " jest zamontowany z korzenia btrfs (subvol=/) — rollback typu swap jest niemożliwy"); }
+        $smi = btrfs.mountInfo($cfg["snapshot_dir"]);
+        if ($smi["target"] === $mi["target"] || starts_with($smi["fsroot"] . "/", $mi["fsroot"] . "/")) {
+            throw new Exception("katalog snapshotów " . $cfg["snapshot_dir"] . " leży wewnątrz zastępowanego subwolumenu " . $mi["fsroot"]
+                . " — przenieś go na osobny subwolumen (np. @snapshots zamontowany w " . $cfg["snapshot_dir"] . ")");
+        }
+        if ($smi["source"] !== $mi["source"]) { throw new Exception("katalog snapshotów leży na innym urządzeniu niż " . $cfg["subvolume"]); }
+        $steps[] = "zamontowanie korzenia btrfs (" . $mi["source"] . ", subvolid=5) w katalogu tymczasowym";
+        $steps[] = "zapisywalna kopia snapshotu #" . $num . " jako " . $rel . ".rollback-new";
+        $steps[] = "zmiana nazw: " . $rel . " -> " . $rel . ".before-rollback-<data>, " . $rel . ".rollback-new -> " . $rel;
+        $e = fstabEntry($cfg["subvolume"]);
+        if ($e !== null && btrfs.mountOption($e["options"], "subvolid") !== null) {
+            $steps[] = "usunięcie opcji subvolid= z fstab w nowym systemie (nowy subwolumen ma inny identyfikator)";
+        }
+        $cmd = File.exists("/proc/cmdline") ? File.read("/proc/cmdline") : "";
+        if (contains($cmd, "subvolid=")) {
+            $warnings[] = "wiersz poleceń jądra zawiera rootflags=subvolid=… — po rollbacku może wskazywać stary subwolumen; zmień na subvol=" . $mi["fsroot"];
+        }
+        $nested = sys.run(sys.btrfsBin(), ["subvolume", "list", "-o", $cfg["subvolume"]]);
+        if ($nested["status"] === 0) {
+            $cnt = 0;
+            foreach (split(trim($nested["stdout"]), "\n") as $l) {
+                if (trim($l) !== "" && !contains($l, ".snapshots")) { $cnt++; }
+            }
+            if ($cnt > 0) { $warnings[] = "wewnątrz " . $cfg["subvolume"] . " są zagnieżdżone subwolumeny (" . $cnt . ") — snapshot ich nie zawiera, w nowym systemie będą puste"; }
+        }
+    } else {
+        $steps[] = "nowy zapisywalny snapshot (kopia #" . $num . ") i ustawienie go jako domyślnego subwolumenu (btrfs subvolume set-default)";
+        $e = fstabEntry($cfg["subvolume"]);
+        if ($e !== null) {
+            $sv = btrfs.mountOption($e["options"], "subvol");
+            if ($sv !== null && $sv !== true && $sv !== "/") {
+                $warnings[] = "fstab ma subvol=" . $sv . " — tryb set-default nie zadziała; użyj --mode swap";
+            }
+        }
+    }
+    if ($cfg["subvolume"] === "/" && $cfg["rollback"]["update_grub"]) { $steps[] = "odświeżenie konfiguracji GRUB (jeśli jest dostępny)"; }
+    $steps[] = "restart komputera, aby uruchomić system ze snapshotu";
+    if ($cfg["subvolume"] === "/" && Directory.exists("/boot")) {
+        try {
+            $b = btrfs.mountInfo("/boot");
+            if ($b["target"] === "/boot") {
+                $warnings[] = "/boot jest osobnym montowaniem — jądro i initramfs w /boot nie są cofane razem z systemem; po rollbacku mogą nie pasować do modułów jądra";
+            }
+        } catch (Exception $e) { }
+    }
+    return ["mode" => $mode, "num" => $num, "snapshot" => $snap, "steps" => $steps, "warnings" => $warnings];
+}
+
+# ───────────── stan: stare subwolumeny do usunięcia po restarcie ─────────────
+func oldFile($cfg) { return stateDir() . "/old-" . $cfg["name"] . ".json"; }
+
+func loadOld($cfg) {
+    if (!File.exists(oldFile($cfg))) { return []; }
+    try { return Json.decode(File.read(oldFile($cfg))); }
+    catch (Exception $e) { return []; }
+}
+
+func saveOld($cfg, $list) {
+    Directory.create(stateDir());
+    File.write(oldFile($cfg), Json.encode($list));
+    return null;
+}
+
+func mountTop($source) {
+    $dir = trim(sys.runOk("mktemp", ["-d", "/tmp/snapshot-manager-top.XXXXXX"]));
+    try {
+        sys.runOk("mount", ["-o", "subvolid=5", $source, $dir]);
+    } catch (Exception $e) {
+        sys.run("rmdir", [$dir]);
+        throw $e;
+    }
+    return $dir;
+}
+
+func umountTop($dir) {
+    sys.run("umount", [$dir]);
+    sys.run("rmdir", [$dir]);
+    return null;
+}
+
+##
+ * Usuwa stare subwolumeny po udanym rollbacku typu swap — dopiero po restarcie, gdy nie są już zamontowane.
+##
+func purgeOld($cfg) {
+    if (!$cfg["rollback"]["purge_old"]) { return []; }
+    $list = loadOld($cfg);
+    if (count($list) === 0) { return []; }
+    $running = "";
+    try { $running = relPath(btrfs.mountInfo($cfg["subvolume"])["fsroot"]); } catch (Exception $e) { return []; }
+    $left = [];
+    $purged = [];
+    foreach ($list as $o) {
+        if ($o["rel"] === $running) { $left[] = $o; continue; }
+        if (sys.isDry()) { eecho("[dry-run] btrfs subvolume delete <korzeń>/" . $o["rel"]); $left[] = $o; continue; }
+        $top = null;
+        try {
+            $top = mountTop($o["source"]);
+            if (Directory.exists($top . "/" . $o["rel"])) { btrfs.deleteSubvolume($top . "/" . $o["rel"]); }
+            sys.info("usunięto poprzedni system: " . $o["rel"]);
+            $purged[] = $o["rel"];
+        } catch (Exception $e) {
+            sys.warn("nie usunięto " . $o["rel"] . ": " . $e->getMessage());
+            $left[] = $o;
+        }
+        if ($top !== null) { umountTop($top); }
+    }
+    if (!sys.isDry()) { saveOld($cfg, $left); }
+    return $purged;
+}
+
+# ───────────── wykonanie ─────────────
+
+##
+ * Usuwa opcję subvolid=… z wiersza fstab dla $mountpoint w pliku $path.
+##
+func stripSubvolid($path, $mountpoint) {
+    if (!File.exists($path)) { return false; }
+    $changed = false;
+    $out = [];
+    foreach (split(File.read($path), "\n") as $raw) {
+        $l = trim($raw);
+        $f = fields($l);
+        if ($l !== "" && !starts_with($l, "#") && count($f) >= 4 && sys.trimSlashRight($f[1]) === $mountpoint && contains($f[3], "subvolid=")) {
+            $opts = [];
+            foreach (split($f[3], ",") as $o) { if (!starts_with($o, "subvolid=")) { $opts[] = $o; } }
+            $f[3] = join($opts, ",");
+            $out[] = join($f, "\t");
+            $changed = true;
+        } else {
+            $out[] = $raw;
+        }
+    }
+    if ($changed) {
+        $st = File.stat($path);
+        File.write($path, join($out, "\n"));
+        File.chmod($path, $st["mode"]);
+    }
+    return $changed;
+}
+
+func swapRoot($cfg, $num) {
+    $mi = btrfs.mountInfo($cfg["subvolume"]);
+    $rel = relPath($mi["fsroot"]);
+    $snapRel = btrfs.showSubvolume(store.snapPath($cfg, $num))["path"];
+    $newRel = $rel . ".rollback-new";
+    $oldRel = $rel . ".before-rollback-" . nowStamp();
+    $top = mountTop($mi["source"]);
+    try {
+        if (!Directory.exists($top . "/" . $snapRel)) { throw new Exception("w korzeniu btrfs brak subwolumenu " . $snapRel); }
+        if (Directory.exists($top . "/" . $newRel)) { throw new Exception("pozostałość po przerwanym rollbacku: " . $newRel . " (usuń ją: btrfs subvolume delete)"); }
+        btrfs.createSnapshot($top . "/" . $snapRel, $top . "/" . $newRel, false);
+        if (stripSubvolid($top . "/" . $newRel . "/etc/fstab", $cfg["subvolume"])) { sys.info("usunięto subvolid= z fstab nowego systemu"); }
+        sys.runOk("mv", [$top . "/" . $rel, $top . "/" . $oldRel]);
+        try {
+            sys.runOk("mv", [$top . "/" . $newRel, $top . "/" . $rel]);
+        } catch (Exception $e) {
+            sys.run("mv", [$top . "/" . $oldRel, $top . "/" . $rel]);   # cofnij zmianę nazwy
+            throw $e;
+        }
+        $list = loadOld($cfg);
+        $list[] = ["source" => $mi["source"], "rel" => $oldRel, "date" => sys.nowSeconds()];
+        saveOld($cfg, $list);
+    } catch (Exception $e) {
+        umountTop($top);
+        throw $e;
+    }
+    umountTop($top);
+    return ["old" => $oldRel, "new" => $rel];
+}
+
+func setDefaultRoot($cfg, $num) {
+    $lock = sys.lockAcquire($cfg["name"]);
+    try {
+        $new = store.nextNum($cfg);
+        Directory.create(store.numDir($cfg, $new));
+        btrfs.createSnapshot(store.snapPath($cfg, $num), store.snapPath($cfg, $new), false);
+        store.write($cfg, store.newSnapshot($new, "single", sys.nowSeconds(), "Rollback do #" . $num, "", 0, ["important" => "yes", "rollback-of" => strval($num)]));
+        $id = btrfs.showSubvolume(store.snapPath($cfg, $new))["id"];
+        btrfs.setDefault($id, $cfg["subvolume"]);
+        sys.lockRelease($lock);
+        return ["new" => $new, "id" => $id];
+    } catch (Exception $e) {
+        sys.lockRelease($lock);
+        throw $e;
+    }
+}
+
+func updateGrub($cfg) {
+    if ($cfg["subvolume"] !== "/" || !$cfg["rollback"]["update_grub"]) { return false; }
+    $cmd = null;
+    if (File.exists("/boot/grub/grub.cfg") && sys.commandExists("grub-mkconfig")) { $cmd = ["grub-mkconfig", ["-o", "/boot/grub/grub.cfg"]]; }
+    else if (sys.commandExists("update-grub")) { $cmd = ["update-grub", []]; }
+    else if (File.exists("/boot/grub2/grub.cfg") && sys.commandExists("grub2-mkconfig")) { $cmd = ["grub2-mkconfig", ["-o", "/boot/grub2/grub.cfg"]]; }
+    if ($cmd === null) { return false; }
+    try {
+        sys.mutate($cmd[0], $cmd[1]);
+        sys.info("odświeżono konfigurację GRUB");
+        return true;
+    } catch (Exception $e) {
+        sys.warn("nie udało się odświeżyć GRUB: " . $e->getMessage());
+        return false;
+    }
+}
+
+##
+ * Wykonuje rollback do snapshotu $num. Zwraca ["mode","safety"=>numer snapshotu bezpieczeństwa,"message"].
+ * W trybie --dry-run tylko wypisuje plan.
+##
+func execute($cfg, $num, $requestedMode = null) {
+    sys.requireRoot();
+    $p = plan($cfg, $num, $requestedMode);
+    if (sys.isDry()) {
+        eecho("[dry-run] tryb: " . $p["mode"]);
+        foreach ($p["steps"] as $s) { eecho("[dry-run] - " . $s); }
+        return ["mode" => $p["mode"], "safety" => 0, "message" => "dry-run: nic nie zmieniono"];
+    }
+    $safety = manager.create($cfg, [
+        "type" => "single", "description" => "Przed rollbackiem do #" . $num, "cleanup" => "number",
+        "userdata" => ["rollback-safety" => "yes"]
+    ]);
+    sys.info("snapshot bezpieczeństwa: #" . $safety["num"]);
+    if ($p["mode"] === "swap") {
+        $r = swapRoot($cfg, $num);
+        sys.info("zamieniono " . $r["new"] . " (kopia #" . $num . "); poprzedni system: " . $r["old"]);
+    } else {
+        $r = setDefaultRoot($cfg, $num);
+        sys.info("ustawiono domyślny subwolumen: snapshot #" . $r["new"] . " (id " . $r["id"] . ")");
+    }
+    updateGrub($cfg);
+    return [
+        "mode" => $p["mode"], "safety" => $safety["num"],
+        "message" => "Gotowe. Zrestartuj komputer, aby uruchomić system ze snapshotu #" . $num . "."
+    ];
+}
