@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Snapshot Manager: snapshot przed transakcją
+When = PreTransaction
+Exec = /usr/share/snapshot-manager/hooks/sm-hook.sh pre pacman
