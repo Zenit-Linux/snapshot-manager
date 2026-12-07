@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snapshot Manager</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo" aria-hidden="true">◧</span> Snapshot Manager <small id="ver"></small></div>
+  <div class="spacer"></div>
+  <label class="cfg">Konfiguracja
+    <select id="config"></select>
+  </label>
+  <button id="quit" class="ghost" title="Zamknij serwer GUI">Zakończ</button>
+</header>
+
+<main>
+  <section class="space" aria-label="Wolne miejsce">
+    <div class="bar"><div id="bar-fill"></div></div>
+    <span id="space-text"></span>
+  </section>
+
+  <section class="toolbar">
+    <button id="btn-create" class="primary">＋ Nowy snapshot</button>
+    <button id="btn-refresh">Odśwież</button>
+    <button id="btn-cleanup">Uruchom cleanup</button>
+    <button id="btn-delete" class="danger" disabled>Usuń zaznaczone</button>
+  </section>
+
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th><input type="checkbox" id="all" aria-label="Zaznacz wszystkie"></th>
+        <th>#</th><th>Typ</th><th>Data</th><th>Cleanup</th><th>Opis</th><th class="actions">Akcje</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p id="empty" hidden>Brak snapshotów. Utwórz pierwszy przyciskiem powyżej.</p>
+</main>
+
+<dialog id="dlg-create">
+  <form method="dialog" id="form-create">
+    <h2>Nowy snapshot</h2>
+    <label>Opis <input id="c-desc" maxlength="200" autocomplete="off" placeholder="np. przed aktualizacją"></label>
+    <label>Automatyczne czyszczenie
+      <select id="c-cleanup">
+        <option value="none">brak (zostaje, dopóki go nie usuniesz)</option>
+        <option value="number">number (stare są usuwane wg limitu)</option>
+      </select>
+    </label>
+    <label class="inline"><input type="checkbox" id="c-important"> Ważny</label>
+    <menu><button value="cancel" type="button" class="cancel">Anuluj</button><button class="primary" id="c-ok" type="submit">Utwórz</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-edit">
+  <form method="dialog" id="form-edit">
+    <h2>Edytuj snapshot <span id="e-num"></span></h2>
+    <label>Opis <input id="e-desc" maxlength="200" autocomplete="off"></label>
+    <label>Automatyczne czyszczenie
+      <select id="e-cleanup">
+        <option value="none">brak</option>
+        <option value="number">number</option>
+        <option value="timeline">timeline</option>
+      </select>
+    </label>
+    <label class="inline"><input type="checkbox" id="e-important"> Ważny</label>
+    <menu><button type="button" class="cancel">Anuluj</button><button class="primary" type="submit">Zapisz</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-rollback">
+  <form method="dialog" id="form-rollback">
+    <h2>Przywrócić system ze snapshotu <span id="r-num"></span>?</h2>
+    <p id="r-info"></p>
+    <p>Tryb: <b id="r-mode"></b></p>
+    <ol id="r-steps"></ol>
+    <ul id="r-warn" class="warn"></ul>
+    <p class="note">Przed zmianą powstanie snapshot bezpieczeństwa. Zmiana zadziała po <b>restarcie komputera</b>.</p>
+    <menu><button type="button" class="cancel">Anuluj</button><button class="danger" id="r-ok" type="submit">Przywróć</button></menu>
+  </form>
+</dialog>
+
+<dialog id="dlg-msg"><form method="dialog"><h2 id="m-title"></h2><p id="m-text"></p><menu><button class="primary">OK</button></menu></form></dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
