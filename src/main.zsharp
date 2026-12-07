@@ -1,0 +1,333 @@
+#!/usr/bin/env zsi
+##
+ * Snapshot Manager — menedżer snapshotów btrfs dla Zenit Linux (CLI + GUI w przeglądarce + praca w tle).
+ * Inspirowany snapperem; układ katalogu snapshotów jest zgodny ze snapperem (grub-btrfs widzi te snapshoty).
+ *
+ *   snapshot-manager list | create | modify | delete | rollback | cleanup | timeline | status
+ *                    list-configs | create-config | gui | version | help
+##
+
+import Std.Os;
+import Std.Json;
+import Std.Args;
+import Std.Time;
+import sys;
+import config;
+import store;
+import btrfs;
+import manager;
+import cleanup;
+import rollback;
+import gui;
+
+func spec() {
+    return [
+        "name" => "snapshot-manager",
+        "version" => sys.version(),
+        "summary" => "Snapshoty btrfs: w tle, z CLI i GUI, z rollbackiem całego systemu.",
+        "positional" => "POLECENIE [argumenty]",
+        "options" => [
+            ["long" => "config", "short" => "c", "value" => "NAZWA", "help" => "konfiguracja (domyślnie: root albo jedyna)"],
+            ["long" => "type", "short" => "t", "value" => "TYP", "help" => "create: single | pre | post", "default" => "single"],
+            ["long" => "pre", "short" => "p", "value" => "NUM", "help" => "create -t post: numer snapshotu pre", "type" => "int"],
+            ["long" => "description", "short" => "d", "value" => "OPIS", "help" => "create/modify: opis snapshotu"],
+            ["long" => "cleanup", "short" => "C", "value" => "ALGORYTM", "help" => "create/modify: number | timeline | none"],
+            ["long" => "important", "short" => "i", "flag" => true, "help" => "create/modify: oznacz jako ważny"],
+            ["long" => "print-number", "flag" => true, "help" => "create: wypisz tylko numer nowego snapshotu"],
+            ["long" => "json", "flag" => true, "help" => "list/status: wynik w JSON"],
+            ["long" => "mode", "value" => "TRYB", "help" => "rollback: auto | swap | set-default"],
+            ["long" => "yes", "short" => "y", "flag" => true, "help" => "rollback: bez pytania o potwierdzenie"],
+            ["long" => "dry-run", "short" => "n", "flag" => true, "help" => "pokaż, co zostałoby zrobione, nic nie zmieniaj"],
+            ["long" => "snapshot-dir", "value" => "KATALOG", "help" => "create-config: katalog snapshotów"],
+            ["long" => "port", "value" => "PORT", "help" => "gui: port (domyślnie 8765)", "type" => "int"],
+            ["long" => "no-browser", "flag" => true, "help" => "gui: nie otwieraj przeglądarki"],
+            ["long" => "desktop-env", "value" => "JSON", "help" => "(wewnętrzne) środowisko pulpitu przekazane przez pkexec"],
+            ["long" => "quiet", "short" => "q", "flag" => true, "help" => "mniej komunikatów"],
+            ["long" => "verbose", "short" => "v", "flag" => true, "help" => "pokaż wykonywane polecenia"]
+        ]
+    ];
+}
+
+func helpText() {
+    $t = Args.usage(spec());
+    $t .= "\n\npolecenia:\n";
+    $t .= "  list                         lista snapshotów\n";
+    $t .= "  create [-d OPIS]             nowy snapshot (-t pre|post, -p NUM, -C number|timeline, -i)\n";
+    $t .= "  modify NUM [-d OPIS] [-C ..] zmiana opisu / cleanup / ważności\n";
+    $t .= "  delete NUM|ZAKRES...         usuń snapshoty (np. 3 5-8)\n";
+    $t .= "  rollback NUM                 zrób ze snapshotu NUM działający system (po restarcie)\n";
+    $t .= "  cleanup [ALGORYTM]           number | timeline | space | all (domyślnie all)\n";
+    $t .= "  timeline                     snapshot w tle, jeśli czas + cleanup (wywołuje timer systemd)\n";
+    $t .= "  status                       stan konfiguracji, miejsca i timera\n";
+    $t .= "  list-configs                 lista konfiguracji\n";
+    $t .= "  create-config NAZWA SUBWOL.  nowa konfiguracja (np. root /, home /home)\n";
+    $t .= "  gui                          graficzny interfejs w przeglądarce (127.0.0.1)\n";
+    return $t;
+}
+
+# ───────────── pomocnicze ─────────────
+func cfgOf($opts) { return config.load(config.resolveName($opts["config"])); }
+
+func cleanupArg($v) {
+    if ($v === null) { return null; }
+    if ($v === "none" || $v === "") { return ""; }
+    return $v;
+}
+
+func confirm($question) {
+    necho($question . " [t/N] ");
+    $a = lower(trim(read_line()));
+    return $a === "t" || $a === "tak" || $a === "y" || $a === "yes";
+}
+
+func snapLine($s, $active) {
+    $flags = ($active ? "*" : "") . (store.isImportant($s) ? "!" : "");
+    return [
+        $s["num"] . $flags, $s["type"], $s["pre_num"] > 0 ? strval($s["pre_num"]) : "-", sys.formatLocal($s["date"]),
+        $s["cleanup"] === "" ? "-" : $s["cleanup"], $s["description"]
+    ];
+}
+
+func snapJson($s, $active) {
+    return [
+        "num" => $s["num"], "type" => $s["type"], "pre_num" => $s["pre_num"], "date" => $s["date"], "date_text" => sys.formatLocal($s["date"]),
+        "description" => $s["description"], "cleanup" => $s["cleanup"], "important" => store.isImportant($s),
+        "active" => $active, "userdata" => $s["userdata"]
+    ];
+}
+
+# ───────────── polecenia ─────────────
+func cmdList($opts) {
+    $cfg = cfgOf($opts);
+    $snaps = store.all($cfg);
+    $active = manager.activeNum($cfg);
+    if ($opts["json"]) {
+        $out = [];
+        foreach ($snaps as $s) { $out[] = snapJson($s, $s["num"] === $active); }
+        echo Json.encodePretty($out);
+        return 0;
+    }
+    echo "Konfiguracja: " . $cfg["name"] . "  (" . $cfg["subvolume"] . ", snapshoty w " . $cfg["snapshot_dir"] . ")  — " . count($snaps) . " snapshotów";
+    if (count($snaps) === 0) { return 0; }
+    $w = [5, 6, 4, 16, 9];
+    echo sys.tableRow(["#", "Typ", "Pre", "Data", "Cleanup", "Opis"], $w);
+    foreach ($snaps as $s) { echo sys.tableRow(snapLine($s, $s["num"] === $active), $w); }
+    echo "(* = z niego działa system, ! = ważny)";
+    return 0;
+}
+
+func cmdCreate($opts) {
+    $cfg = cfgOf($opts);
+    $o = ["type" => $opts["type"], "description" => $opts["description"] ?? "", "important" => $opts["important"]];
+    if ($opts["pre"] !== null) { $o["pre_num"] = $opts["pre"]; }
+    $c = cleanupArg($opts["cleanup"]);
+    if ($c !== null) { $o["cleanup"] = $c; }
+    $s = manager.create($cfg, $o);
+    if ($opts["print-number"]) { echo $s["num"]; }
+    else if ($opts["dry-run"]) { sys.info("(dry-run) powstałby snapshot #" . $s["num"] . " (" . $cfg["name"] . ")"); }
+    else { sys.info("utworzono snapshot #" . $s["num"] . " (" . $cfg["name"] . ")"); }
+    return 0;
+}
+
+func cmdModify($opts, $args) {
+    if (count($args) < 2) { throw new Exception("użycie: modify NUM [-d OPIS] [-C number|timeline|none] [-i]"); }
+    $cfg = cfgOf($opts);
+    $changes = [];
+    if ($opts["description"] !== null) { $changes["description"] = $opts["description"]; }
+    if ($opts["cleanup"] !== null) { $changes["cleanup"] = cleanupArg($opts["cleanup"]); }
+    if ($opts["important"]) { $changes["important"] = true; }
+    if (count($changes) === 0) { throw new Exception("nic do zmiany (podaj -d, -C albo -i)"); }
+    foreach (manager.parseRange($args[1]) as $n) { manager.modify($cfg, $n, $changes); sys.info("zmieniono snapshot #" . $n); }
+    return 0;
+}
+
+func cmdDelete($opts, $args) {
+    if (count($args) < 2) { throw new Exception("użycie: delete NUM|ZAKRES..."); }
+    $cfg = cfgOf($opts);
+    $nums = [];
+    foreach (array_slice($args, 1) as $a) { foreach (manager.parseRange($a) as $n) { $nums[] = $n; } }
+    $failed = 0;
+    foreach ($nums as $n) {
+        try { manager.delete($cfg, $n); sys.info("usunięto snapshot #" . $n); }
+        catch (Exception $e) { sys.err($e->getMessage()); $failed++; }
+    }
+    return $failed === 0 ? 0 : 1;
+}
+
+func cmdRollback($opts, $args) {
+    if (count($args) < 2 || !sys.isNumber($args[1])) { throw new Exception("użycie: rollback NUM [--mode swap|set-default] [--yes] [--dry-run]"); }
+    $cfg = cfgOf($opts);
+    $num = intval($args[1]);
+    $p = rollback.plan($cfg, $num, $opts["mode"]);
+    echo "Rollback konfiguracji \"" . $cfg["name"] . "\" (" . $cfg["subvolume"] . ") do snapshotu #" . $num . " z " . sys.formatLocal($p["snapshot"]["date"]);
+    if ($p["snapshot"]["description"] !== "") { echo "Opis: " . $p["snapshot"]["description"]; }
+    echo "Tryb: " . $p["mode"];
+    echo "Kroki:";
+    foreach ($p["steps"] as $s) { echo "  - " . $s; }
+    foreach ($p["warnings"] as $w) { echo "UWAGA: " . $w; }
+    if ($opts["dry-run"]) { return 0; }
+    if (!$opts["yes"] && !confirm("Zmiany w systemie zadziałają po restarcie. Kontynuować?")) { echo "Przerwano."; return 1; }
+    $r = rollback.execute($cfg, $num, $opts["mode"]);
+    echo $r["message"];
+    return 0;
+}
+
+func runCleanup($cfg, $algo) {
+    $done = cleanup.run($cfg, $algo);
+    $purged = rollback.purgeOld($cfg);
+    return count($done) + count($purged);
+}
+
+func cmdCleanup($opts, $args) {
+    $algo = count($args) > 1 ? $args[1] : "all";
+    $cfg = cfgOf($opts);
+    $n = runCleanup($cfg, $algo);
+    sys.info("cleanup (" . $algo . "): usunięto " . $n . " element(ów)");
+    return 0;
+}
+
+func cmdTimeline($opts) {
+    $cfgs = [];
+    if ($opts["config"] !== null) { $cfgs[] = cfgOf($opts); } else { $cfgs = config.loadAll(); }
+    if (count($cfgs) === 0) { throw new Exception("brak konfiguracji w " . config.configDir()); }
+    $failed = 0;
+    foreach ($cfgs as $cfg) {
+        try {
+            $s = manager.timelineIfDue($cfg);
+            if ($s !== null) { sys.info($cfg["name"] . ": snapshot timeline #" . $s["num"]); }
+            runCleanup($cfg, "all");
+        } catch (Exception $e) {
+            sys.err($cfg["name"] . ": " . $e->getMessage());
+            $failed++;
+        }
+    }
+    return $failed === 0 ? 0 : 1;
+}
+
+func timerState() {
+    $r = sys.run("systemctl", ["is-active", "snapshot-manager.timer"]);
+    $t = trim($r["stdout"]);
+    return $t === "" ? "nieznany" : $t;
+}
+
+func configStatus($cfg) {
+    $snaps = [];
+    $err = null;
+    try { $snaps = store.all($cfg); } catch (Exception $e) { $err = $e->getMessage(); }
+    $newest = 0;
+    foreach ($snaps as $s) { if ($s["date"] > $newest) { $newest = $s["date"]; } }
+    $sp = Directory.exists($cfg["snapshot_dir"]) ? btrfs.space($cfg["snapshot_dir"]) : ["avail" => 0, "size" => 0, "percent" => 0];
+    $mode = "?";
+    try { $mode = rollback.detectMode($cfg); } catch (Exception $e) { $mode = "nieznany (" . $e->getMessage() . ")"; }
+    return [
+        "name" => $cfg["name"], "subvolume" => $cfg["subvolume"], "snapshot_dir" => $cfg["snapshot_dir"],
+        "snapshots" => count($snaps), "newest" => $newest, "free_percent" => $sp["percent"], "free_bytes" => $sp["avail"], "size_bytes" => $sp["size"],
+        "rollback_mode" => $mode, "timeline" => $cfg["timeline"]["enabled"], "snapshot_dir_exists" => Directory.exists($cfg["snapshot_dir"]),
+        "active" => manager.activeNum($cfg), "error" => $err
+    ];
+}
+
+func cmdStatus($opts) {
+    $list = [];
+    foreach (config.loadAll() as $cfg) { $list[] = configStatus($cfg); }
+    $timer = timerState();
+    if ($opts["json"]) { echo Json.encodePretty(["version" => sys.version(), "timer" => $timer, "configs" => $list]); return 0; }
+    echo "Snapshot Manager " . sys.version() . " — timer w tle: " . $timer;
+    if ($timer !== "active") { echo "  (włącz: systemctl enable --now snapshot-manager.timer)"; }
+    if (count($list) === 0) { echo "Brak konfiguracji. Utwórz: snapshot-manager create-config root /"; return 0; }
+    foreach ($list as $c) {
+        echo "";
+        echo $c["name"] . "  " . $c["subvolume"];
+        echo "  snapshotów:     " . $c["snapshots"] . ($c["newest"] > 0 ? "  (ostatni: " . sys.formatLocal($c["newest"]) . ")" : "");
+        echo "  wolne miejsce:  " . $c["free_percent"] . "% (" . sys.humanSize($c["free_bytes"]) . " z " . sys.humanSize($c["size_bytes"]) . ")";
+        echo "  tryb rollbacku: " . $c["rollback_mode"];
+        echo "  timeline:       " . ($c["timeline"] ? "włączony" : "wyłączony");
+        if (!$c["snapshot_dir_exists"]) { echo "  UWAGA: brak katalogu " . $c["snapshot_dir"]; }
+        if ($c["error"] !== null) { echo "  BŁĄD: " . $c["error"]; }
+    }
+    return 0;
+}
+
+func cmdListConfigs() {
+    foreach (config.loadAll() as $c) { echo pad_right($c["name"], 12) . $c["subvolume"] . "  →  " . $c["snapshot_dir"]; }
+    return 0;
+}
+
+func cmdCreateConfig($opts, $args) {
+    if (count($args) < 3) { throw new Exception("użycie: create-config NAZWA SUBWOLUMEN [--snapshot-dir KATALOG]"); }
+    sys.requireRoot();
+    $name = $args[1];
+    $sub = sys.trimSlashRight($args[2]);
+    if (!config.validName($name)) { throw new Exception("niepoprawna nazwa: " . $name . " (litery, cyfry, - _ .)"); }
+    if (File.exists(config.pathOf($name))) { throw new Exception("konfiguracja \"" . $name . "\" już istnieje: " . config.pathOf($name)); }
+    if (!starts_with($sub, "/") || !Directory.exists($sub)) { throw new Exception("subwolumen musi być istniejącą ścieżką bezwzględną: " . $sub); }
+    if (!btrfs.isBtrfs($sub)) { throw new Exception($sub . " nie leży na btrfs"); }
+    if (!btrfs.isSubvolume($sub)) { throw new Exception($sub . " nie jest subwolumenem btrfs"); }
+    $given = $opts["snapshot-dir"] ?? "";
+    $text = config.render($sub, $given);
+    $cfg = config.parse($name, $text, config.pathOf($name));
+    if (!Directory.exists($cfg["snapshot_dir"])) {
+        btrfs.createSubvolume($cfg["snapshot_dir"]);
+        sys.mutate("chmod", ["750", $cfg["snapshot_dir"]]);
+        sys.info("utworzono subwolumen snapshotów " . $cfg["snapshot_dir"]);
+    }
+    if (!sys.isDry()) {
+        Directory.create(config.configDir());
+        File.write(config.pathOf($name), $text);
+        File.chmod(config.pathOf($name), 420);
+    }
+    sys.info("zapisano " . config.pathOf($name));
+    sys.info("Wskazówka: dla rollbacku typu swap katalog snapshotów powinien być osobnym subwolumenem (np. @snapshots) zamontowanym w " . $cfg["snapshot_dir"] . ".");
+    sys.info("Pierwszy snapshot: snapshot-manager -c " . $name . " create -d \"start\"");
+    return 0;
+}
+
+func cmdGui($opts) {
+    $port = $opts["port"] ?? 8765;
+    if (!sys.isRoot()) { return gui.relaunchAsRoot($port, !$opts["no-browser"]); }
+    $denv = null;
+    if ($opts["desktop-env"] !== null) {
+        try { $denv = Json.decode($opts["desktop-env"]); } catch (Exception $e) { $denv = null; }
+        if (!is_array($denv)) { $denv = null; }
+    }
+    return gui.serve($port, !$opts["no-browser"], $denv);
+}
+
+# ───────────── main ─────────────
+func main() {
+    $res = null;
+    try { $res = Args.parse(spec()); }
+    catch (Exception $e) { sys.err($e->getMessage()); eecho("(snapshot-manager --help)"); return 2; }
+    if ($res["help"]) { echo helpText(); return 0; }
+    if ($res["version"]) { echo "snapshot-manager " . sys.version(); return 0; }
+    $opts = $res["opts"];
+    $args = $res["args"];
+    if (count($args) === 0) { echo helpText(); return 2; }
+    sys.setFlag("SM_DRY_RUN", $opts["dry-run"]);
+    sys.setFlag("SM_QUIET", $opts["quiet"] || $opts["print-number"]);
+    sys.setFlag("SM_VERBOSE", $opts["verbose"]);
+    $cmd = $args[0];
+    try {
+        if ($cmd === "list" || $cmd === "ls") { return cmdList($opts); }
+        if ($cmd === "create") { return cmdCreate($opts); }
+        if ($cmd === "modify") { return cmdModify($opts, $args); }
+        if ($cmd === "delete" || $cmd === "rm") { return cmdDelete($opts, $args); }
+        if ($cmd === "rollback") { return cmdRollback($opts, $args); }
+        if ($cmd === "cleanup") { return cmdCleanup($opts, $args); }
+        if ($cmd === "timeline") { return cmdTimeline($opts); }
+        if ($cmd === "status") { return cmdStatus($opts); }
+        if ($cmd === "list-configs") { return cmdListConfigs(); }
+        if ($cmd === "create-config") { return cmdCreateConfig($opts, $args); }
+        if ($cmd === "gui") { return cmdGui($opts); }
+        if ($cmd === "version") { echo "snapshot-manager " . sys.version(); return 0; }
+        if ($cmd === "help") { echo helpText(); return 0; }
+    } catch (Exception $e) {
+        sys.err($e->getMessage());
+        return 1;
+    }
+    sys.err("nieznane polecenie: " . $cmd);
+    eecho("(snapshot-manager --help)");
+    return 2;
+}
+
+exit(main());
