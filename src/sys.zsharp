@@ -1,0 +1,233 @@
+namespace sys;
+
+import Std.Os;
+import Std.Time;
+
+##
+ * sys — warstwa systemowa Snapshot Managera: uruchamianie poleceń (z trybem --dry-run), komunikaty,
+ * czas, drobne narzędzia tekstowe. Stan globalny (dry-run, quiet, verbose) trzymany w zmiennych środowiska,
+ * bo Z# nie ma zmiennych globalnych widocznych między modułami.
+##
+
+func version() { return "0.1.0"; }
+
+# ───────────── flagi globalne ─────────────
+func flag($name) {
+    $v = System.env($name);
+    return $v !== null && $v !== "" && $v !== "0";
+}
+func setFlag($name, $on) { System.setEnv($name, $on ? "1" : "0"); return null; }
+
+func isDry() { return flag("SM_DRY_RUN"); }
+func isQuiet() { return flag("SM_QUIET"); }
+func isVerbose() { return flag("SM_VERBOSE"); }
+
+# ───────────── komunikaty ─────────────
+func info($msg) { if (!isQuiet()) { echo $msg; } return null; }
+func warn($msg) { eecho("uwaga: " . $msg); return null; }
+func err($msg) { eecho("błąd: " . $msg); return null; }
+func debug($msg) { if (isVerbose()) { eecho("+ " . $msg); } return null; }
+
+# ───────────── uruchamianie poleceń ─────────────
+func quoteArg($s) {
+    $s = strval($s);
+    if ($s === "" || contains($s, " ") || contains($s, "\"") || contains($s, "'") || contains($s, "$")) {
+        return "'" . replace($s, "'", "'\\''") . "'";
+    }
+    return $s;
+}
+
+func showCmd($cmd, $args) {
+    $parts = [quoteArg($cmd)];
+    foreach ($args as $a) { $parts[] = quoteArg($a); }
+    return join($parts, " ");
+}
+
+##
+ * Uruchamia polecenie bez powłoki. Zwraca ["status","stdout","stderr"]; brak programu => status 127.
+##
+func run($cmd, $args = []) {
+    debug(showCmd($cmd, $args));
+    return Process.run($cmd, $args);
+}
+
+func fail($cmd, $args, $res) {
+    $msg = trim($res["stderr"]);
+    if ($msg === "") { $msg = trim($res["stdout"]); }
+    if ($msg === "") { $msg = "kod wyjścia " . $res["status"]; }
+    throw new Exception(showCmd($cmd, $args) . ": " . $msg);
+}
+
+##
+ * Jak run(), ale rzuca wyjątek przy kodzie != 0; zwraca stdout.
+##
+func runOk($cmd, $args = []) {
+    $r = run($cmd, $args);
+    if ($r["status"] !== 0) { fail($cmd, $args, $r); }
+    return $r["stdout"];
+}
+
+##
+ * Polecenie zmieniające system. W trybie --dry-run tylko je wypisuje i zwraca pusty wynik.
+##
+func mutate($cmd, $args = []) {
+    if (isDry()) {
+        eecho("[dry-run] " . showCmd($cmd, $args));
+        return "";
+    }
+    return runOk($cmd, $args);
+}
+
+func btrfsBin() {
+    $b = System.env("SNAPSHOT_MANAGER_BTRFS");
+    return ($b === null || $b === "") ? "btrfs" : $b;
+}
+
+func btrfs($args) { return runOk(btrfsBin(), $args); }
+func btrfsMutate($args) { return mutate(btrfsBin(), $args); }
+
+func commandExists($name) { return Os.which($name) !== null; }
+
+# ───────────── użytkownik / uprawnienia ─────────────
+func uid() {
+    $r = run("id", ["-u"]);
+    if ($r["status"] !== 0) { return -1; }
+    return intval(trim($r["stdout"]));
+}
+func isRoot() { return uid() === 0; }
+
+func requireRoot() {
+    if (!isRoot() && !isDry()) { throw new Exception("ta operacja wymaga uprawnień roota (użyj sudo albo pkexec)"); }
+    return null;
+}
+
+# ───────────── czas ─────────────
+func idiv($a, $b) { return Time.floorDiv($a, $b); }
+
+func nowSeconds() {
+    $e = System.env("SNAPSHOT_MANAGER_NOW");   # tylko do testów
+    if ($e !== null && $e !== "") { return intval($e); }
+    return Time.nowSeconds();
+}
+
+func formatUtc($ts) { return Time.format(Time.fromUnix($ts, 0), "%Y-%m-%d %H:%M:%S"); }
+
+func formatLocal($ts) {
+    return Time.format(Time.fromUnix($ts, Time.localOffset($ts)), "%Y-%m-%d %H:%M");
+}
+
+##
+ * "YYYY-MM-DD HH:MM:SS" (UTC, format info.xml snappera) => sekundy uniksowe.
+ ##
+func parseUtc($text) {
+    $p = Time.parse(trim($text), "%Y-%m-%d %H:%M:%S");
+    return Time.toUnix($p);
+}
+
+func humanAge($sec) {
+    if ($sec < 0) { $sec = 0; }
+    if ($sec < 120) { return $sec . " s"; }
+    if ($sec < 7200) { return idiv($sec, 60) . " min"; }
+    if ($sec < 172800) { return idiv($sec, 3600) . " h"; }
+    return idiv($sec, 86400) . " d";
+}
+
+func humanSize($bytes) {
+    if ($bytes < 1024) { return $bytes . " B"; }
+    $units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    $v = $bytes * 1.0;
+    $i = -1;
+    while ($v >= 1024.0 && $i < 4) { $v = $v / 1024.0; $i++; }
+    $t = strval(round1($v));
+    return $t . " " . $units[$i];
+}
+
+func round1($v) {
+    $x = intval($v * 10.0 + 0.5);
+    return idiv($x, 10) . "." . ($x % 10);
+}
+
+# ───────────── tekst ─────────────
+func isNumber($s) {
+    $s = strval($s);
+    if ($s === "") { return false; }
+    foreach (chars($s) as $c) { if (!is_digit($c)) { return false; } }
+    return true;
+}
+
+func xmlEscape($s) {
+    $s = replace(strval($s), "&", "&amp;");
+    $s = replace($s, "<", "&lt;");
+    $s = replace($s, ">", "&gt;");
+    $s = replace($s, "\"", "&quot;");
+    $s = replace($s, "'", "&apos;");
+    return $s;
+}
+
+func xmlUnescape($s) {
+    $s = replace($s, "&lt;", "<");
+    $s = replace($s, "&gt;", ">");
+    $s = replace($s, "&quot;", "\"");
+    $s = replace($s, "&apos;", "'");
+    return replace($s, "&amp;", "&");
+}
+
+func trimSlashRight($p) {
+    while (strlen($p) > 1 && ends_with($p, "/")) { $p = substr($p, 0, strlen($p) - 1); }
+    return $p;
+}
+
+func lastLine($text) {
+    $lines = split(trim($text), "\n");
+    return $lines[count($lines) - 1];
+}
+
+func firstLine($text) {
+    $lines = split($text, "\n");
+    return trim($lines[0]);
+}
+
+func tableRow($cells, $widths) {
+    $out = "";
+    for ($i = 0; $i < count($cells); $i++) {
+        $c = strval($cells[$i]);
+        if ($i < count($cells) - 1) { $c = pad_right($c, $widths[$i]) . "  "; }
+        $out .= $c;
+    }
+    return $out;
+}
+
+# ───────────── blokada (jeden proces na konfigurację) ─────────────
+func lockDir() {
+    $d = System.env("SNAPSHOT_MANAGER_RUN_DIR");
+    return ($d === null || $d === "") ? "/run/snapshot-manager" : $d;
+}
+
+func pidAlive($pid) { return $pid > 0 && Directory.exists("/proc/" . $pid); }
+
+##
+ * Zdobywa blokadę (atomowy mkdir). Martwą blokadę (proces nie żyje) przejmuje. Zwraca ścieżkę blokady.
+##
+func lockAcquire($name) {
+    Directory.create(lockDir());
+    $dir = lockDir() . "/" . $name . ".lock";
+    for ($try = 0; $try < 2; $try++) {
+        $r = Process.run("mkdir", [$dir]);
+        if ($r["status"] === 0) {
+            File.write($dir . "/pid", strval(System.pid()));
+            return $dir;
+        }
+        $owner = 0;
+        if (File.exists($dir . "/pid")) { $owner = intval(trim(File.read($dir . "/pid"))); }
+        if ($owner > 0 && pidAlive($owner)) {
+            throw new Exception("inna instancja (pid " . $owner . ") pracuje na konfiguracji \"" . $name . "\"");
+        }
+        Os.removeAll($dir);
+    }
+    throw new Exception("nie można zdobyć blokady " . $dir);
+}
+
+func lockRelease($dir) {
+    Os.removeAll($dir);
+    return null;
+}
