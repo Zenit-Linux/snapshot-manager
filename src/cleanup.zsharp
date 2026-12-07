@@ -1,0 +1,202 @@
+namespace cleanup;
+
+import Std.Time;
+import sys;
+import store;
+import manager;
+import btrfs;
+
+##
+ * cleanup — usuwanie starych snapshotów. Funkcje select* są czyste (bez dostępu do systemu), więc testowalne;
+ * run* wykonują faktyczne usuwanie.
+ *
+ * Algorytmy:
+ *   number   — zachowuje `limit` najnowszych zwykłych i `limit_important` najnowszych ważnych snapshotów z cleanup=number
+ *   timeline — zachowuje najnowszy snapshot z każdej godziny/doby/tygodnia/miesiąca/roku, w granicach limit_*
+ *   space    — gdy wolne miejsce < min_free_percent, usuwa najstarsze (maks. space.max_delete na uruchomienie)
+ * Nigdy nie usuwa: snapshotów młodszych niż min_age, ważnych (important=yes) w timeline, aktualnie uruchomionego systemu.
+##
+
+func bucketKeys($ts, $offset) {
+    $p = Time.fromUnix($ts, $offset);
+    $days = Time.daysFromCivil($p["year"], $p["month"], $p["day"]);
+    return [
+        "hourly" => Time.format($p, "%Y-%m-%d %H"),
+        "daily" => Time.format($p, "%Y-%m-%d"),
+        "weekly" => "W" . sys.idiv($days + 3, 7),    # tygodnie od poniedziałku
+        "monthly" => Time.format($p, "%Y-%m"),
+        "yearly" => Time.format($p, "%Y")
+    ];
+}
+
+func sortDesc($snaps) {
+    return usort($snaps, fn($a, $b) => ($b["date"] !== $a["date"]) ? ($b["date"] - $a["date"]) : ($b["num"] - $a["num"]));
+}
+
+func sortAsc($snaps) {
+    return usort($snaps, fn($a, $b) => ($a["date"] !== $b["date"]) ? ($a["date"] - $b["date"]) : ($a["num"] - $b["num"]));
+}
+
+func numSet($nums) {
+    $s = [];
+    foreach ($nums as $n) { $s[strval($n)] = true; }
+    return $s;
+}
+
+##
+ * Nie rozdzielaj par: pre, do którego odwołuje się zachowany post, zostaje.
+##
+func protectPairs($snaps, $del) {
+    $set = numSet($del);
+    $out = [];
+    foreach ($del as $n) {
+        $keep = false;
+        foreach ($snaps as $s) {
+            if ($s["pre_num"] === $n && !has_key($set, strval($s["num"]))) { $keep = true; }
+        }
+        if (!$keep) { $out[] = $n; }
+    }
+    return $out;
+}
+
+func eligible($s, $now, $minAge, $protectedSet) {
+    return ($now - $s["date"]) >= $minAge && !has_key($protectedSet, strval($s["num"]));
+}
+
+##
+ * Numery snapshotów do usunięcia wg algorytmu "number".
+##
+func selectNumber($snaps, $n, $now, $protected) {
+    $ps = numSet($protected);
+    $ordinary = [];
+    $important = [];
+    foreach ($snaps as $s) {
+        if ($s["cleanup"] !== "number") { continue; }
+        if (store.isImportant($s)) { $important[] = $s; } else { $ordinary[] = $s; }
+    }
+    $del = [];
+    $lists = [[sortDesc($ordinary), $n["limit"]], [sortDesc($important), $n["limit_important"]]];
+    foreach ($lists as $l) {
+        $i = 0;
+        foreach ($l[0] as $s) {
+            if ($i >= $l[1] && eligible($s, $now, $n["min_age"], $ps)) { $del[] = $s["num"]; }
+            $i++;
+        }
+    }
+    return sort(protectPairs($snaps, $del));
+}
+
+##
+ * Numery snapshotów do usunięcia wg algorytmu "timeline".
+ ##
+func selectTimeline($snaps, $t, $now, $protected, $offset) {
+    $ps = numSet($protected);
+    $pool = [];
+    foreach ($snaps as $s) {
+        if ($s["cleanup"] === "timeline" && !store.isImportant($s)) { $pool[] = $s; }
+    }
+    $pool = sortDesc($pool);
+    $keys = [];
+    foreach ($pool as $s) { $keys[strval($s["num"])] = bucketKeys($s["date"], $offset); }
+    $keep = [];
+    foreach (["hourly", "daily", "weekly", "monthly", "yearly"] as $level) {
+        $limit = $t["limit_" . $level];
+        if ($limit <= 0) { continue; }
+        $seen = [];
+        $count = 0;
+        foreach ($pool as $s) {
+            $k = $keys[strval($s["num"])][$level];
+            if (!has_key($seen, $k) && $count < $limit) {
+                $seen[$k] = true;
+                $count++;
+                $keep[strval($s["num"])] = true;
+            }
+        }
+    }
+    $del = [];
+    foreach ($pool as $s) {
+        if (!has_key($keep, strval($s["num"])) && eligible($s, $now, $t["min_age"], $ps)) { $del[] = $s["num"]; }
+    }
+    return sort(protectPairs($snaps, $del));
+}
+
+# ───────────── wykonanie ─────────────
+
+func deleteAll($cfg, $nums) {
+    $done = [];
+    foreach ($nums as $n) {
+        try {
+            manager.delete($cfg, $n);
+            sys.info("usunięto snapshot #" . $n);
+            $done[] = $n;
+        } catch (Exception $e) {
+            sys.warn("nie usunięto #" . $n . ": " . $e->getMessage());
+        }
+    }
+    return $done;
+}
+
+func protectedNums($cfg) {
+    $a = manager.activeNum($cfg);
+    return $a > 0 ? [$a] : [];
+}
+
+func runNumber($cfg) {
+    if (!$cfg["number"]["enabled"]) { return []; }
+    $del = selectNumber(store.all($cfg), $cfg["number"], sys.nowSeconds(), protectedNums($cfg));
+    return deleteAll($cfg, $del);
+}
+
+func runTimeline($cfg) {
+    if (!$cfg["timeline"]["enabled"]) { return []; }
+    $now = sys.nowSeconds();
+    $del = selectTimeline(store.all($cfg), $cfg["timeline"], $now, protectedNums($cfg), Time.localOffset($now));
+    return deleteAll($cfg, $del);
+}
+
+func runSpace($cfg) {
+    $min = $cfg["space"]["min_free_percent"];
+    $done = [];
+    if ($min <= 0 || !Directory.exists($cfg["snapshot_dir"])) { return $done; }
+    for ($round = 0; $round < $cfg["space"]["max_delete"]; $round++) {
+        $sp = btrfs.space($cfg["snapshot_dir"]);
+        if ($sp["percent"] >= $min) { break; }
+        $snaps = store.all($cfg);
+        if (count($snaps) < 2) { break; }
+        $newest = 0;
+        foreach ($snaps as $s) { if ($s["num"] > $newest) { $newest = $s["num"]; } }
+        $ps = numSet(protectedNums($cfg));
+        $pick = null;
+        foreach (sortAsc($snaps) as $s) {
+            if ($s["num"] === $newest || has_key($ps, strval($s["num"]))) { continue; }
+            if ($s["cleanup"] === "") { continue; }
+            if (store.isImportant($s)) { continue; }
+            $hasPost = false;
+            foreach ($snaps as $q) { if ($q["pre_num"] === $s["num"]) { $hasPost = true; } }
+            if ($hasPost) { continue; }
+            $pick = $s["num"];
+            break;
+        }
+        if ($pick === null) { break; }
+        sys.info("mało miejsca (" . $sp["percent"] . "% wolne < " . $min . "%): usuwam najstarszy snapshot #" . $pick);
+        $got = deleteAll($cfg, [$pick]);
+        if (count($got) === 0) { break; }
+        foreach ($got as $g) { $done[] = $g; }
+        btrfs.syncFs($cfg["snapshot_dir"]);
+        if (sys.isDry()) { break; }
+    }
+    return $done;
+}
+
+##
+ * Uruchamia wskazany algorytm ("number", "timeline", "space", "all"). Zwraca listę usuniętych numerów.
+##
+func run($cfg, $algo = "all") {
+    if (!in_array($algo, ["number", "timeline", "space", "all"])) { throw new Exception("algorytm: number, timeline, space albo all"); }
+    sys.requireRoot();
+    $done = [];
+    if ($algo === "number" || $algo === "all") { foreach (runNumber($cfg) as $n) { $done[] = $n; } }
+    if ($algo === "timeline" || $algo === "all") { foreach (runTimeline($cfg) as $n) { $done[] = $n; } }
+    if ($algo === "space" || $algo === "all") { foreach (runSpace($cfg) as $n) { $done[] = $n; } }
+    return $done;
+}
