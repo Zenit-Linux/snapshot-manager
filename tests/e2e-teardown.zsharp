@@ -1,0 +1,7 @@
+#!/bin/sh
+# Odmontowuje i usuwa środowisko z e2e-setup.sh. Użycie: sh tests/e2e-teardown.sh /tmp/smtest.XXXXXX
+T="$1"
+[ -n "$T" ] && [ -d "$T" ] || exit 0
+umount "$T/sys/.snapshots" 2>/dev/null; umount "$T/sys" 2>/dev/null; umount "$T/top" 2>/dev/null
+LD=$(losetup -j "$T/img" -O NAME -n 2>/dev/null); [ -n "$LD" ] && losetup -d $LD 2>/dev/null
+rm -rf "$T"
