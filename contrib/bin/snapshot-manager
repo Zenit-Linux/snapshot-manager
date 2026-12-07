@@ -1,0 +1,5 @@
+#!/bin/sh
+# Wrapper: uruchamia Snapshot Managera w interpreterze Z# (zsi). Zainstalowany jako /usr/bin/snapshot-manager.
+export SNAPSHOT_MANAGER_BIN=/usr/bin/snapshot-manager
+export SNAPSHOT_MANAGER_SHARE=/usr/share/snapshot-manager
+exec zsi /usr/share/snapshot-manager/src/main.zsharp "$@"
