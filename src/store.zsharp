@@ -1,0 +1,139 @@
+namespace store;
+
+import Std.Os;
+import sys;
+
+##
+ * store — metadane snapshotów. Układ jak w snapperze (dzięki temu grub-btrfs, btrfs-assistant i snapper widzą te snapshoty):
+ *   <snapshot_dir>/<N>/snapshot   — subwolumen btrfs tylko do odczytu
+ *   <snapshot_dir>/<N>/info.xml   — typ, data (UTC), opis, algorytm cleanup, pre_num, userdata
+ * Snapshot w pamięci: ["num","type","date"(unix),"description","cleanup","pre_num"(0=brak),"userdata"=>[k=>v]].
+##
+
+func numDir($cfg, $num) { return $cfg["snapshot_dir"] . "/" . $num; }
+func snapPath($cfg, $num) { return $cfg["snapshot_dir"] . "/" . $num . "/snapshot"; }
+func infoPath($cfg, $num) { return $cfg["snapshot_dir"] . "/" . $num . "/info.xml"; }
+
+func newSnapshot($num, $type, $date, $description, $cleanup, $preNum = 0, $userdata = []) {
+    return [
+        "num" => $num, "type" => $type, "date" => $date, "description" => $description,
+        "cleanup" => $cleanup, "pre_num" => $preNum, "userdata" => $userdata
+    ];
+}
+
+func isImportant($s) {
+    return has_key($s["userdata"], "important") && $s["userdata"]["important"] === "yes";
+}
+
+# ───────────── info.xml ─────────────
+func render($s) {
+    $o = "<?xml version=\"1.0\"?>\n<snapshot>\n";
+    $o .= "  <type>" . sys.xmlEscape($s["type"]) . "</type>\n";
+    $o .= "  <num>" . $s["num"] . "</num>\n";
+    $o .= "  <date>" . sys.formatUtc($s["date"]) . "</date>\n";
+    if ($s["pre_num"] > 0) { $o .= "  <pre_num>" . $s["pre_num"] . "</pre_num>\n"; }
+    $o .= "  <description>" . sys.xmlEscape($s["description"]) . "</description>\n";
+    if ($s["cleanup"] !== "") { $o .= "  <cleanup>" . sys.xmlEscape($s["cleanup"]) . "</cleanup>\n"; }
+    foreach ($s["userdata"] as $k => $v) {
+        $o .= "  <userdata>\n    <key>" . sys.xmlEscape($k) . "</key>\n    <value>" . sys.xmlEscape($v) . "</value>\n  </userdata>\n";
+    }
+    $o .= "</snapshot>\n";
+    return $o;
+}
+
+##
+ * Zawartość pierwszego <tag>...</tag> w $xml od pozycji $from; null gdy brak. Zwraca [tekst, pozycja_za_tagiem].
+##
+func tag($xml, $name, $from = 0) {
+    $open = "<" . $name . ">";
+    $close = "</" . $name . ">";
+    $rest = substr($xml, $from);
+    $a = index_of($rest, $open);
+    if ($a < 0) { return null; }
+    $b = index_of($rest, $close);
+    if ($b < 0 || $b < $a) { return null; }
+    $start = $a + strlen($open);
+    return [substr($rest, $start, $b - $start), $from + $b + strlen($close)];
+}
+
+func parse($xml) {
+    $s = ["num" => 0, "type" => "single", "date" => 0, "description" => "", "cleanup" => "", "pre_num" => 0, "userdata" => []];
+    $t = tag($xml, "num");
+    if ($t === null || !sys.isNumber(trim($t[0]))) { throw new Exception("info.xml: brak <num>"); }
+    $s["num"] = intval(trim($t[0]));
+    $t = tag($xml, "type");
+    if ($t !== null) { $s["type"] = sys.xmlUnescape(trim($t[0])); }
+    $t = tag($xml, "date");
+    if ($t !== null) { $s["date"] = sys.parseUtc($t[0]); }
+    $t = tag($xml, "pre_num");
+    if ($t !== null && sys.isNumber(trim($t[0]))) { $s["pre_num"] = intval(trim($t[0])); }
+    $t = tag($xml, "description");
+    if ($t !== null) { $s["description"] = sys.xmlUnescape($t[0]); }
+    $t = tag($xml, "cleanup");
+    if ($t !== null) { $s["cleanup"] = sys.xmlUnescape(trim($t[0])); }
+    $pos = 0;
+    while (true) {
+        $u = tag($xml, "userdata", $pos);
+        if ($u === null) { break; }
+        $pos = $u[1];
+        $k = tag($u[0], "key");
+        $v = tag($u[0], "value");
+        if ($k !== null && $v !== null) { $s["userdata"][sys.xmlUnescape(trim($k[0]))] = sys.xmlUnescape($v[0]); }
+    }
+    return $s;
+}
+
+# ───────────── dostęp do katalogu snapshotów ─────────────
+func exists($cfg, $num) { return File.exists(infoPath($cfg, $num)); }
+
+func read($cfg, $num) {
+    $p = infoPath($cfg, $num);
+    if (!File.exists($p)) { throw new Exception("snapshot #" . $num . " nie istnieje"); }
+    return parse(File.read($p));
+}
+
+func write($cfg, $s) {
+    File.write(infoPath($cfg, $s["num"]), render($s));
+    return null;
+}
+
+##
+ * Numery snapshotów (rosnąco) — katalogi o nazwie liczbowej z info.xml.
+##
+func nums($cfg) {
+    $dir = $cfg["snapshot_dir"];
+    $out = [];
+    if (!Directory.exists($dir)) { return $out; }
+    foreach (Directory.list($dir) as $n) {
+        if (sys.isNumber($n) && File.exists($dir . "/" . $n . "/info.xml")) { $out[] = intval($n); }
+    }
+    return sort($out);
+}
+
+##
+ * Wszystkie snapshoty konfiguracji, rosnąco po numerze. Uszkodzone info.xml są pomijane z ostrzeżeniem.
+##
+func all($cfg) {
+    $out = [];
+    foreach (nums($cfg) as $n) {
+        try { $out[] = read($cfg, $n); }
+        catch (Exception $e) { sys.warn("snapshot #" . $n . ": " . $e->getMessage()); }
+    }
+    return $out;
+}
+
+func nextNum($cfg) {
+    $max = 0;
+    $dir = $cfg["snapshot_dir"];
+    if (Directory.exists($dir)) {
+        foreach (Directory.list($dir) as $n) {
+            if (sys.isNumber($n) && intval($n) > $max) { $max = intval($n); }
+        }
+    }
+    return $max + 1;
+}
+
+func find($snaps, $num) {
+    foreach ($snaps as $s) { if ($s["num"] === $num) { return $s; } }
+    return null;
+}
