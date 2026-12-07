@@ -1,0 +1,20 @@
+#!/bin/sh
+# Tworzy testowy btrfs na pliku loop w układzie płaskim (@, @snapshots) i wypisuje zmienne środowiska.
+# Użycie: eval "$(sh tests/e2e-setup.sh)"   (wymaga roota, btrfs-progs, obsługi loop)
+set -e
+T=$(mktemp -d /tmp/smtest.XXXXXX)
+truncate -s 1G "$T/img"
+mkfs.btrfs -q -f "$T/img"
+mkdir -p "$T/top" "$T/sys"
+mount -o loop "$T/img" "$T/top"
+DEV=$(findmnt -n -o SOURCE "$T/top")
+btrfs subvolume create "$T/top/@" >/dev/null
+btrfs subvolume create "$T/top/@snapshots" >/dev/null
+mount -o subvol=@ "$DEV" "$T/sys"
+mkdir -p "$T/sys/.snapshots" "$T/sys/etc"
+mount -o subvol=@snapshots "$DEV" "$T/sys/.snapshots"
+ID=$(btrfs subvolume show "$T/sys" | awk '/Subvolume ID:/{print $3}')
+printf '%s\t%s\tbtrfs\tsubvol=/@,subvolid=%s,noatime\t0\t0\n' "$DEV" "$T/sys" "$ID" > "$T/fstab"
+cp "$T/fstab" "$T/sys/etc/fstab"
+mkdir -p "$T/conf" "$T/state" "$T/run"
+echo "export T=$T DEV=$DEV SNAPSHOT_MANAGER_CONFIG_DIR=$T/conf SNAPSHOT_MANAGER_FSTAB=$T/fstab SNAPSHOT_MANAGER_STATE_DIR=$T/state SNAPSHOT_MANAGER_RUN_DIR=$T/run SNAPSHOT_MANAGER_SHARE=/home/claude/snapshot-manager/share"
