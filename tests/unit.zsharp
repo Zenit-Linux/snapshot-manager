@@ -1,0 +1,87 @@
+import ../src/sys;
+import ../src/store;
+import ../src/config;
+import ../src/manager;
+import ../src/cleanup;
+import Std.Json;
+
+$failed = 0;
+$total = 0;
+
+func check($name, $got, $want) {
+    return [$name, Json.encode($got) === Json.encode($want), Json.encode($got), Json.encode($want)];
+}
+
+$results = [];
+
+# ── info.xml: round-trip i zgodność ze snapperem ──
+$s = store.newSnapshot(7, "pre", 1716290681, "a <b> & \"c\"", "number", 0, ["important" => "yes", "k" => "v&w"]);
+$xml = store.render($s);
+$results[] = check("xml roundtrip", store.parse($xml), $s);
+$snapper = "<?xml version=\"1.0\"?>\n<snapshot>\n  <type>single</type>\n  <num>3</num>\n  <date>2024-05-21 11:24:41</date>\n  <description>timeline</description>\n  <cleanup>timeline</cleanup>\n</snapshot>\n";
+$p = store.parse($snapper);
+$results[] = check("snapper info.xml", [$p["num"], $p["type"], $p["date"], $p["description"], $p["cleanup"]], [3, "single", 1716290681, "timeline", "timeline"]);
+$results[] = check("post ma pre_num", store.parse(store.render(store.newSnapshot(9, "post", 100, "x", "number", 8)))["pre_num"], 8);
+
+# ── zakresy ──
+$results[] = check("range", manager.parseRange("1,4-6,5, 9"), [1, 4, 5, 6, 9]);
+
+# ── config ──
+$c = config.parse("root", "subvolume = \"/\"\n[timeline]\nlimit_hourly = 2\n");
+$results[] = check("config domyślne", [$c["snapshot_dir"], $c["timeline"]["limit_hourly"], $c["timeline"]["limit_daily"], $c["number"]["limit"]], ["/.snapshots", 2, 7, 10]);
+$c2 = config.parse("home", "subvolume = \"/home/\"\n");
+$results[] = check("config home", [$c2["subvolume"], $c2["snapshot_dir"]], ["/home", "/home/.snapshots"]);
+$bad = false;
+try { config.parse("x", "[timeline]\nbogus = 1\n"); } catch (Exception $e) { $bad = true; }
+$results[] = check("config nieznany klucz", $bad, true);
+$bad = false;
+try { config.parse("x", "[timeline]\nlimit_hourly = \"a\"\n"); } catch (Exception $e) { $bad = true; }
+$results[] = check("config zły typ", $bad, true);
+$results[] = check("nazwa ../x", config.validName("../x"), false);
+$results[] = check("nazwa root", config.validName("root"), true);
+
+# ── cleanup: number ──
+$base = 1700000000;
+func mk($num, $ageH, $cleanup, $important = false, $type = "single", $pre = 0) {
+    $ud = $important ? ["important" => "yes"] : [];
+    return store.newSnapshot($num, $type, 1700000000 - $ageH * 3600, "s" . $num, $cleanup, $pre, $ud);
+}
+$snaps = [];
+for ($i = 1; $i <= 14; $i++) { $snaps[] = mk($i, 100 - $i, "number"); }
+$snaps[] = mk(20, 500, ""); # ręczny — nigdy nie usuwany
+$n = ["limit" => 10, "limit_important" => 5, "min_age" => 1800];
+$results[] = check("number: zostaje 10 najnowszych", cleanup.selectNumber($snaps, $n, $base, []), [1, 2, 3, 4]);
+$results[] = check("number: chroniony aktywny", cleanup.selectNumber($snaps, $n, $base, [2]), [1, 3, 4]);
+$young = [mk(1, 100, "number"), mk(2, 0, "number"), mk(3, 0, "number")];
+$results[] = check("number: min_age", cleanup.selectNumber($young, ["limit" => 1, "limit_important" => 0, "min_age" => 1800], $base, []), [1]);
+$imp = [mk(1, 50, "number", true), mk(2, 40, "number", true), mk(3, 30, "number", false)];
+$results[] = check("number: ważne osobno", cleanup.selectNumber($imp, ["limit" => 5, "limit_important" => 1, "min_age" => 0], $base, []), [1]);
+$pairs = [mk(1, 90, "number", false, "pre"), mk(2, 89, "number", false, "post", 1), mk(3, 10, "number"), mk(4, 9, "number")];
+$results[] = check("number: pre z zachowanym post zostaje", cleanup.selectNumber($pairs, ["limit" => 3, "limit_important" => 0, "min_age" => 0], $base, []), []);
+$results[] = check("number: para usuwana razem", cleanup.selectNumber($pairs, ["limit" => 1, "limit_important" => 0, "min_age" => 0], $base, []), [1, 2, 3]);
+
+# ── cleanup: timeline (UTC, offset 0) ──
+$tl = [];
+# co 30 minut przez 30 godzin
+for ($i = 0; $i < 60; $i++) { $tl[] = store.newSnapshot($i + 1, "single", $base - $i * 1800, "timeline", "timeline", 0, []); }
+$t = ["limit_hourly" => 3, "limit_daily" => 0, "limit_weekly" => 0, "limit_monthly" => 0, "limit_yearly" => 0, "min_age" => 0];
+$del = cleanup.selectTimeline($tl, $t, $base, [], 0);
+$results[] = check("timeline: 3 godziny => zostają 3, usuń 57", count($del), 57);
+$results[] = check("timeline: najnowszy zostaje", in_array(1, $del), false);
+$t2 = ["limit_hourly" => 0, "limit_daily" => 2, "limit_weekly" => 0, "limit_monthly" => 0, "limit_yearly" => 0, "min_age" => 0];
+$del2 = cleanup.selectTimeline($tl, $t2, $base, [], 0);
+$results[] = check("timeline: 2 dni", count($tl) - count($del2), 2);
+$results[] = check("timeline: ręczne nietknięte", cleanup.selectTimeline([mk(1, 500, "")], $t, $base, [], 0), []);
+$tmix = ["limit_hourly" => 1, "limit_daily" => 3, "limit_weekly" => 0, "limit_monthly" => 0, "limit_yearly" => 0, "min_age" => 0];
+$days = [];
+for ($i = 0; $i < 5; $i++) { $days[] = store.newSnapshot($i + 1, "single", $base - $i * 86400, "t", "timeline", 0, []); }
+$results[] = check("timeline: 3 dni, reszta do usunięcia", cleanup.selectTimeline($days, $tmix, $base, [], 0), [4, 5]);
+$results[] = check("timeline: min_age chroni", cleanup.selectTimeline($days, ["limit_hourly" => 0, "limit_daily" => 1, "limit_weekly" => 0, "limit_monthly" => 0, "limit_yearly" => 0, "min_age" => 90000], $base, [], 0), [3, 4, 5]);
+
+foreach ($results as $r) {
+    $total++;
+    if ($r[1]) { echo "PASS " . $r[0]; }
+    else { $failed++; echo "FAIL " . $r[0] . "\n   dostał: " . $r[2] . "\n   oczekiwano: " . $r[3]; }
+}
+echo $total - $failed . "/" . $total . " testów OK";
+exit($failed === 0 ? 0 : 1);
