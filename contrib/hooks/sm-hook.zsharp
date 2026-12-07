@@ -1,0 +1,19 @@
+#!/bin/sh
+# Snapshot pre/post wokół transakcji menedżera pakietów.
+# Użycie: sm-hook.sh pre|post NAZWA   (np. pacman, apt) — konfiguracja: SM_HOOK_CONFIG (domyślnie root)
+set -u
+MODE="${1:-}"; NAME="${2:-pakiety}"; CFG="${SM_HOOK_CONFIG:-root}"
+STATE="/run/snapshot-manager/hook-$CFG-$NAME.pre"
+BIN="${SNAPSHOT_MANAGER_BIN:-/usr/bin/snapshot-manager}"
+mkdir -p /run/snapshot-manager
+case "$MODE" in
+  pre)
+    N=$("$BIN" -c "$CFG" create -t pre -d "$NAME" --print-number) || { echo "snapshot-manager: nie udało się utworzyć snapshotu pre" >&2; exit 0; }
+    echo "$N" > "$STATE" ;;
+  post)
+    [ -f "$STATE" ] || exit 0
+    PRE=$(cat "$STATE"); rm -f "$STATE"
+    "$BIN" -c "$CFG" create -t post -p "$PRE" -d "$NAME" --print-number >/dev/null || echo "snapshot-manager: nie udało się utworzyć snapshotu post" >&2 ;;
+  *) echo "użycie: $0 pre|post NAZWA" >&2; exit 2 ;;
+esac
+exit 0
